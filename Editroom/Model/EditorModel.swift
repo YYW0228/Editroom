@@ -2620,7 +2620,11 @@ final class EditorModel: ObservableObject {
             await self.syncFolders()
             // Copies held for an unsaved project that's been left behind.
             if !CommandLine.arguments.contains("--selftest") { self.clearUnusedHeldMedia() }
-            if offerLocate, !self.missingAssets.isEmpty { self.offerToLocateMissing() }
+            // Files that moved to a familiar place are re-pointed quietly, then only what's left
+            // and wasn't answered "Not Now" before asks.
+            await self.autoRelinkMovedFiles()
+            self.clearDismissedIfFound()
+            if offerLocate, !self.promptableMissingAssets.isEmpty { self.offerToLocateMissing() }
         }
     }
 
@@ -2629,6 +2633,69 @@ final class EditorModel: ObservableObject {
     /// Library items whose file can't be found.
     var missingAssets: [MediaAsset] {
         project.assets.filter { !FileManager.default.fileExists(atPath: $0.url.path) }
+    }
+
+    /// Missing items the project hasn't been answered "Not Now" for.
+    var promptableMissingAssets: [MediaAsset] {
+        let dismissed = Self.dismissedMissing(for: fileURL)
+        return missingAssets.filter { !dismissed.contains($0.url.standardizedFileURL.path) }
+    }
+
+    /// "Not Now" answers per project, so opening the same project again doesn't ask twice.
+    private static let dismissedMissingKey = "MissingMediaDismissed"
+
+    private static func dismissedMissing(for project: URL?) -> Set<String> {
+        guard let key = project?.path,
+              let all = UserDefaults.standard.dictionary(forKey: dismissedMissingKey) as? [String: [String]] else { return [] }
+        return Set(all[key] ?? [])
+    }
+
+    private static func setDismissedMissing(_ paths: [String], for project: URL?) {
+        guard let key = project?.path else { return }
+        var all = UserDefaults.standard.dictionary(forKey: dismissedMissingKey) as? [String: [String]] ?? [:]
+        all[key] = paths
+        UserDefaults.standard.set(all, forKey: dismissedMissingKey)
+    }
+
+    /// Every path the project answered "Not Now" about is on disk again (or re-pointed): the answer
+    /// no longer stands, so a future loss asks about it again.
+    private func clearDismissedIfFound() {
+        guard let key = fileURL?.path else { return }
+        let dismissed = Self.dismissedMissing(for: fileURL)
+        let missing = Set(missingAssets.map { $0.url.standardizedFileURL.path })
+        guard !dismissed.isEmpty, dismissed.isDisjoint(with: missing) else { return }
+        var all = UserDefaults.standard.dictionary(forKey: Self.dismissedMissingKey) as? [String: [String]] ?? [:]
+        all[key] = nil
+        UserDefaults.standard.set(all, forKey: Self.dismissedMissingKey)
+    }
+
+    /// A file the user moved somewhere familiar: same name under the folder it was in, that folder's
+    /// parent, or Movies, Desktop and Downloads (one level deep). Exactly one match, and it's
+    /// pointed at without asking — the "Locate" panel is what a guess would have been anyway.
+    private func autoRelinkMovedFiles() async {
+        let fm = FileManager.default
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        for asset in missingAssets {
+            let gone = asset.url
+            let name = gone.lastPathComponent
+            let parents = [gone.deletingLastPathComponent(), gone.deletingLastPathComponent().deletingLastPathComponent()]
+            let roots = parents + [home.appendingPathComponent("Movies"), home.appendingPathComponent("Desktop"), home.appendingPathComponent("Downloads")]
+            let used = Set(project.assets.map { $0.url.standardizedFileURL.path }).subtracting([gone.standardizedFileURL.path])
+            var hits = [URL]()
+            for root in roots {
+                if fm.fileExists(atPath: root.appendingPathComponent(name).path) { hits.append(root.appendingPathComponent(name)) }
+                for sub in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [] where sub.hasDirectoryPath {
+                    let candidate = sub.appendingPathComponent(name)
+                    if fm.fileExists(atPath: candidate.path) { hits.append(candidate) }
+                }
+            }
+            hits = hits.map { $0.standardizedFileURL }.filter {
+                $0 != gone.standardizedFileURL && !used.contains($0.path)
+                    && !$0.path.hasPrefix(home.appendingPathComponent(".Trash").path)
+            }
+            guard hits.count == 1, let url = hits.first else { continue }
+            if await relink(asset.id, to: url) { NSLog("Editroom auto-relinked “\(name)” to \(url.path)") }
+        }
     }
 
     /// Points a library item at a new file, then looks in that file's folder for any other missing
@@ -2748,7 +2815,7 @@ final class EditorModel: ObservableObject {
     }
 
     private func offerToLocateMissing() {
-        let missing = missingAssets
+        let missing = promptableMissingAssets
         guard let first = missing.first else { return }
         // A linked folder that's gone: located once, for everything in it.
         if let f = project.folders?.first(where: { f in !MediaFolder.isFolder(f.path) && missing.contains { MediaFolder.contains(f.path, $0.path) } }) {
@@ -2759,6 +2826,7 @@ final class EditorModel: ObservableObject {
             alert.addButton(withTitle: "Locate…")
             alert.addButton(withTitle: "Not Now")
             if alert.runModal() == .alertFirstButtonReturn { locateFolder(f.id) }
+            else { Self.setDismissedMissing(missing.map { $0.url.standardizedFileURL.path }, for: fileURL) }
             return
         }
         let names = missing.prefix(6).map { URL(fileURLWithPath: $0.path).lastPathComponent }
@@ -2769,5 +2837,6 @@ final class EditorModel: ObservableObject {
         alert.addButton(withTitle: "Locate…")
         alert.addButton(withTitle: "Not Now")
         if alert.runModal() == .alertFirstButtonReturn { locate(first.id, thenOthers: true) }
+        else { Self.setDismissedMissing(missing.map { $0.url.standardizedFileURL.path }, for: fileURL) }
     }
 }
