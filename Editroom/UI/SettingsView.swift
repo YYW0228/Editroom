@@ -528,8 +528,11 @@ private struct MagicSettings: View {
     @ObservedObject var model: EditorModel
     @ObservedObject var server = MCPServer.shared
     @ObservedObject var connect = AgentConnect.shared
+    @ObservedObject var providers = LLMProviderStore.shared
     @AppStorage("magicEnabled") private var magicEnabled = true
     @AppStorage("magicShowWork") private var showWork = true
+    /// The endpoint being added or renamed; setting it opens the sheet.
+    @State private var editor: LLMProvider?
 
     /// Claude Code only when it's on this Mac.
     private var apps: [AgentApp] {
@@ -571,6 +574,38 @@ private struct MagicSettings: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
+                    SectionLabel(text: "Local AI endpoints")
+                    VStack(spacing: 0) {
+                        if providers.providers.isEmpty {
+                            Text("Nothing registered yet. Add an OpenAI-compatible server — one from llama.cpp, vLLM, or your own — and Editroom can check it answers and list its models.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.textDim)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                        } else {
+                            ForEach(Array(providers.providers.enumerated()), id: \.element.id) { i, provider in
+                                if i > 0 { Divider().overlay(Theme.stroke) }
+                                ProviderRow(provider: provider) { editor = provider }
+                            }
+                        }
+                        Divider().overlay(Theme.stroke)
+                        HStack {
+                            PillButton(title: "Add Endpoint", prominent: false) {
+                                editor = LLMProvider(name: "", baseURL: "")
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.field))
+                    Text("Endpoints are kept here for Magic to work from. Test asks the server for its list of models; nothing runs an edit through one of these yet.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(text: "Editing from other apps")
                     ToggleRow(title: "Let AI apps edit in Editroom",
                               note: server.enabled
@@ -606,6 +641,166 @@ private struct MagicSettings: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             connect.refresh()
         }
+        .sheet(item: $editor) { endpoint in
+            ProviderEditor(original: endpoint)
+        }
+    }
+}
+
+/// One endpoint in the list: what it answers to, Test/Edit/Delete, and what the last check said.
+private struct ProviderRow: View {
+    let provider: LLMProvider
+    let edit: () -> Void
+    @ObservedObject private var store = LLMProviderStore.shared
+    @State private var testing = false
+    @State private var outcome: LLMProviderStore.Outcome?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textDim)
+                    .frame(width: 26, height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(provider.name.isEmpty ? "Untitled endpoint" : provider.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                    Text(provider.baseURL)
+                        .font(Theme.mono(11))
+                        .foregroundStyle(Theme.textDim)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 10)
+                Button("Edit", action: edit)
+                    .controlSize(.small)
+                    .disabled(testing)
+                PillButton(title: testing ? "Testing…" : "Test", prominent: false) {
+                    testing = true
+                    outcome = nil
+                    Task {
+                        outcome = await store.test(provider)
+                        testing = false
+                    }
+                }
+                .disabled(testing)
+                Button {
+                    store.remove(provider)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textFaint)
+                }
+                .buttonStyle(.plain)
+                .help("Remove \(provider.name.isEmpty ? "this endpoint" : provider.name)")
+            }
+            if let outcome {
+                Text(about(outcome))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(failed(outcome) ? Color(hex: 0xE5735C) : Color(hex: 0x7FB77E))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 38)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private func failed(_ outcome: LLMProviderStore.Outcome) -> Bool {
+        if case .failed = outcome { true } else { false }
+    }
+
+    private func about(_ outcome: LLMProviderStore.Outcome) -> String {
+        switch outcome {
+        case .reachable(let models):
+            if models.isEmpty { return "Reached it — it lists no models." }
+            let shown = models.prefix(6).joined(separator: ", ")
+            return models.count > 6 ? "Working: \(shown) (+\(models.count - 6) more)" : "Working: \(shown)"
+        case .failed(let why):
+            return why
+        }
+    }
+}
+
+/// The sheet that adds an endpoint, or renames one: the three fields and Save/Cancel.
+private struct ProviderEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = LLMProviderStore.shared
+    let original: LLMProvider
+    @State private var name = ""
+    @State private var baseURL = ""
+    @State private var apiKey = ""
+
+    /// A fresh one comes in blank; anything else is being renamed.
+    private var isNew: Bool { original.name.isEmpty && original.baseURL.isEmpty && original.apiKey.isEmpty }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty && !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(isNew ? "Add AI Endpoint" : "Edit AI Endpoint")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.text)
+            field("Name", "Home server", $name, mono: false)
+            field("URL", "http://localhost:8080/v1", $baseURL, mono: true)
+            field("API key", "none, if the server needs none", $apiKey, mono: false, secure: true)
+            Text("Any OpenAI-compatible server answers GET <your URL>/models with its list of models.")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textFaint)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                PillButton(title: isNew ? "Add" : "Save", prominent: true) { save() }
+                    .disabled(!canSave)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 2)
+        }
+        .padding(20)
+        .frame(width: 430)
+        .background(Theme.panel)
+        .onAppear {
+            name = original.name
+            baseURL = original.baseURL
+            apiKey = original.apiKey
+        }
+    }
+
+    private func field(_ title: String, _ placeholder: String, _ text: Binding<String>,
+                       mono: Bool, secure: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textDim)
+                .frame(width: 76, alignment: .leading)
+            Group {
+                if secure { SecureField(placeholder, text: text) } else { TextField(placeholder, text: text) }
+            }
+            .textFieldStyle(.plain)
+            .font(mono ? Theme.mono(12) : .system(size: 12))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.field))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.stroke))
+        }
+    }
+
+    private func save() {
+        var endpoint = original
+        endpoint.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Typing `localhost:8080/v1` is meant as http; make it so rather than guess.
+        if !base.contains("://") { base = "http://" + base }
+        endpoint.baseURL = base
+        endpoint.apiKey = apiKey.trimmingCharacters(in: .whitespaces)
+        if isNew { store.add(endpoint) } else { store.update(endpoint) }
+        dismiss()
     }
 }
 

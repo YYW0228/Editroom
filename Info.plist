@@ -33,6 +33,13 @@
 			</array>
 		</dict>
 	</array>
+	<!-- AI endpoints are often local inference servers on plain HTTP (localhost or the LAN);
+	     only the address-scheme is relaxed, the connection itself still uses whatever the server speaks. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
