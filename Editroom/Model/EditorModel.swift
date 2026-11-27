@@ -1669,13 +1669,39 @@ final class EditorModel: ObservableObject {
         let size = CGSize(width: max(2, (CGFloat(p.width) * scale / 2).rounded() * 2),
                           height: max(2, (CGFloat(p.height) * scale / 2).rounded() * 2))
         guard let built = CompositionBuilder.build(project: p, media: media, renderSize: size, includeAudio: false) else { return nil }
+        let t = min(max(0, time), max(0, built.duration - 1 / p.fps))
         let generator = AVAssetImageGenerator(asset: built.composition)
         generator.videoComposition = built.videoComposition
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        let t = min(max(0, time), max(0, built.duration - 1 / p.fps))
+        if let cg = try? await generator.image(at: CompositionBuilder.time(t)).image, !isBlankFrame(cg) {
+            return NSImage(cgImage: cg, size: .zero)
+        }
+        // A zero-tolerance grab can come back a fully transparent frame without
+        // throwing (it happens on long-GOP sources). Retry tolerant — the nearest
+        // keyframed frame beats a blank — and accept the second answer either way,
+        // since a real blank can just be a hole in the timeline.
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
         guard let cg = try? await generator.image(at: CompositionBuilder.time(t)).image else { return nil }
         return NSImage(cgImage: cg, size: .zero)
+    }
+
+    /// True when nothing was drawn anywhere in a grabbed frame: AVFoundation's tell
+    /// for serving a zero-tolerance request it couldn't answer exactly.
+    private func isBlankFrame(_ cg: CGImage) -> Bool {
+        var buffer = [UInt8](repeating: 0, count: 16 * 16 * 4)
+        guard let ctx = CGContext(data: &buffer, width: 16, height: 16, bitsPerComponent: 8,
+                                  bytesPerRow: 16 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.interpolationQuality = .none
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        var i = 3
+        while i < buffer.count {
+            if buffer[i] > 8 { return false }
+            i += 4
+        }
+        return true
     }
 
     /// A click on a Media panel item. `order` is the items as shown, for ⇧-click ranges.

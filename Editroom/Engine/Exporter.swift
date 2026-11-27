@@ -15,6 +15,8 @@ struct ExportSettings: Equatable {
     var includeAudio = true
     /// Target integrated loudness in LUFS; nil leaves levels as they are.
     var loudness: Double?
+    /// Average video bitrate in kbps, forced by a publish preset; nil estimates from quality.
+    var bitrateKbps: Int?
     /// The output's shape. Anything but the sequence's own crops the picture to fit.
     var shape = Shape.original
     /// Which part of the picture to keep when cropping, as the crop's centre (0...1 across and down).
@@ -70,6 +72,7 @@ struct ExportSettings: Equatable {
     }
 
     func videoBitrate(size: CGSize, fps: Double) -> Int {
+        if let bitrateKbps { return bitrateKbps * 1_000 }
         var bpp = quality == .high ? 0.2 : 0.085
         if codec == .hevc { bpp *= 0.62 }
         return Int(Double(size.width * size.height) * min(fps, 60) * bpp)

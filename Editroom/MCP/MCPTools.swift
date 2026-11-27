@@ -900,6 +900,17 @@ extension MCPTools {
                   "loudness": num("Target loudness in LUFS, as in export."),
                   "wait": ["type": "boolean", "description": "Wait until every file is done (up to about 4 minutes) instead of returning straight away."]], required: ["clip_ids"]),
             tool("export_status", "Export status", "Exports started from Editroom (by anyone): their files and whether they're waiting, running, done or failed.", readOnly: true),
+            tool("list_publish_presets", "Publish presets", "The platform presets publish accepts — height, codec, bitrate and loudness each platform likes.", readOnly: true),
+            tool("publish", "Publish", "Renders the cut with one platform preset's settings (list_publish_presets) and puts the file plus a .metadata.json sidecar (title, description, tags, category, visibility) and a line in publish-log.jsonl into a queue folder, ready to upload. Optional hook runs your own upload command with the finished file: {file}, {metadata}, {preset} and {title} are filled in (they're also in PUBLISH_* environment variables); a hook that fails is reported, never blamed on the render. Not available while making a Magic edit.",
+                 ["preset": ["type": "string", "enum": PublishPipeline.names, "description": "Platform recipe."],
+                  "title": str("Listing title (default: the project's)."),
+                  "description": str("Listing description."),
+                  "tags": ["type": "array", "items": ["type": "string"], "description": "Keywords for the listing."],
+                  "category": str("Listing category, e.g. Education."),
+                  "visibility": ["type": "string", "enum": ["public", "unlisted", "private"], "description": "Default unlisted."],
+                  "directory": str("Queue folder (default: Movies/Editroom Publish Queue)."),
+                  "hook": str("Upload command to run with the finished file, e.g \"my-uploader {file} {metadata}\"; exit 127 just says the command wasn't found.")],
+                 required: ["preset"]),
             tool("search_media", "Search media", "Finds library items by what they show (people, places, things: \"beach\", \"dog\", \"car at night\") and/or what's said in them, with the times in each file. Much quicker than looking at or transcribing each one. Seen and heard on this Mac in the background after import, so a new file may not be searchable yet.",
                  ["shows": str("Words for what's in the shot; every word has to match."), "said": str("Words someone says, in order.")], readOnly: true),
             tool("set_marker", "Set marker", "Adds a marker on the timeline, or changes one (give marker_id, from get_project). Use markers when asked to mark moments (beats, highlights, places to cut).",
@@ -1118,6 +1129,88 @@ extension MCPTools {
             }
             if items.isEmpty { return json(["exports": [Any](), "note": "Nothing exporting, and nothing finished recently."] as [String: Any]) }
             return json(["exports": items] as [String: Any])
+
+        case "list_publish_presets":
+            let list = PublishPipeline.presets.map { entry -> [String: Any] in
+                ["name": entry.name, "label": entry.preset.label, "height": entry.preset.height,
+                 "codec": entry.preset.codec == .h264 ? "h264" : "hevc",
+                 "bitrate_kbps": entry.preset.bitrateKbps, "loudness_lufs": entry.preset.loudness, "note": entry.preset.note]
+            }
+            return json(["presets": list] as [String: Any])
+
+        case "publish":
+            if draft != nil { throw MCPToolError("publish isn't available while making a Magic edit; the person can publish when it's done.") }
+            model.commitLive()
+            let q = model.project
+            guard !q.clips.isEmpty else { throw MCPToolError("The timeline is empty; nothing to publish.") }
+            let pname = (args["preset"] as? String)?.lowercased() ?? ""
+            guard let entry = PublishPipeline.presets.first(where: { $0.name == pname }) else {
+                throw MCPToolError("preset is one of \(PublishPipeline.names.joined(separator: ", ")); list_publish_presets says what each wants.")
+            }
+            let title = ((args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                ? model.title : (args["title"] as? String)!.trimmingCharacters(in: .whitespacesAndNewlines)
+            let visibility = (args["visibility"] as? String) ?? "unlisted"
+            guard ["public", "unlisted", "private"].contains(visibility) else { throw MCPToolError("visibility is public, unlisted or private.") }
+            let s = PublishPipeline.settings(for: entry.preset)
+            let fm = FileManager.default
+            let folder: URL = try {
+                if let d = args["directory"] as? String {
+                    let u = URL(fileURLWithPath: (d as NSString).expandingTildeInPath)
+                    do { try fm.createDirectory(at: u, withIntermediateDirectories: true) }
+                    catch { throw MCPToolError("Can't make \(u.path): \(error.localizedDescription)") }
+                    return u
+                }
+                return PublishPipeline.defaultFolder()
+            }()
+            guard fm.isWritableFile(atPath: folder.path) else { throw MCPToolError("Can't write to \(folder.path).") }
+            var stem = title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            if stem.isEmpty { stem = model.title }
+            var url = folder.appendingPathComponent("\(stem)-\(entry.name)." + s.fileExtension)
+            var n = 2
+            while fm.fileExists(atPath: url.path) || model.exports.items.contains(where: { $0.url == url }) {
+                url = folder.appendingPathComponent("\(stem)-\(entry.name) \(n)." + s.fileExtension)
+                n += 1
+            }
+            model.exports.add(project: q, media: model.media, settings: s, url: url)
+            // Render before queueing the upload: an uploader wants a finished file.
+            let started = Date()
+            var rendered = false
+            while Date().timeIntervalSince(started) < 240 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let item = model.exports.items.first(where: { $0.url == url }) else { rendered = true; break }
+                switch item.status {
+                case .failed(let why): throw MCPToolError("Rendering failed: \(why)")
+                case .done, .cancelled: rendered = true
+                default: break
+                }
+                if rendered { break }
+            }
+            guard rendered else {
+                return json(["status": "still rendering; publish again in a moment or watch export_status",
+                             "file": url.path] as [String: Any])
+            }
+            let metaURL = PublishPipeline.metadataURL(for: url)
+            let meta: [String: Any] = [
+                "platform": entry.preset.label, "preset": entry.name,
+                "title": title, "description": args["description"] as? String ?? "",
+                "tags": args["tags"] as? [String] ?? [], "category": args["category"] as? String ?? "",
+                "visibility": visibility, "file": url.path,
+                "render": ["height": entry.preset.height, "codec": entry.preset.codec == .h264 ? "h264" : "hevc",
+                           "bitrate_kbps": entry.preset.bitrateKbps, "loudness_lufs": entry.preset.loudness],
+                "created": ISO8601DateFormatter().string(from: Date()),
+            ]
+            do { try PublishPipeline.writeJSON(meta, to: metaURL) }
+            catch { throw MCPToolError("Rendered \(url.path) but couldn't write the sidecar: \(error.localizedDescription)") }
+            var out: [String: Any] = ["status": "queued", "platform": entry.preset.label, "preset": entry.name,
+                                      "file": url.path, "metadata": metaURL.path]
+            if let hook = (args["hook"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !hook.isEmpty {
+                let report = PublishPipeline.runHook(hook, file: url, metadata: metaURL, preset: entry.name, title: title)
+                out["hook"] = report
+                PublishPipeline.log(meta.merging(["hook": report]) { _, new in new }, in: folder)
+            } else {
+                PublishPipeline.log(meta, in: folder)
+            }
+            return json(out)
 
         case "search_media":
             let shows = (args["shows"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
