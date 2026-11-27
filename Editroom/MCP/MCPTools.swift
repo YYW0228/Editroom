@@ -29,7 +29,7 @@ enum MCPTools {
 
     // MARK: Definitions
 
-    private static func tool(_ name: String, _ title: String, _ description: String, _ props: [String: Any] = [:],
+    static func tool(_ name: String, _ title: String, _ description: String, _ props: [String: Any] = [:],
                              required: [String] = [], readOnly: Bool = false) -> [String: Any] {
         [
             "name": name,
@@ -39,8 +39,8 @@ enum MCPTools {
             "annotations": ["readOnlyHint": readOnly, "destructiveHint": false, "openWorldHint": false],
         ]
     }
-    private static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
-    private static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
+    static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
+    static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
 
     static var definitions: [[String: Any]] {
         [
@@ -107,7 +107,7 @@ enum MCPTools {
             tool("history", "Undo or redo", "Undoes or redoes the last change (each tool call is one change).", ["action": ["type": "string", "enum": ["undo", "redo"]]], required: ["action"]),
             tool("auto_edit", "Auto edit", "Builds a whole cut from the library on its own: best moments, cut to the beat of a song if there is one, titled. Replaces what's on the timeline (one undo brings it back)."),
             tool("save_project", "Save project", "Saves the project to its file. A project that's never been saved has to be saved by the person."),
-        ] + moreDefinitions
+        ] + moreDefinitions + recorderDefinitions
     }
 
     // MARK: Calls
@@ -579,6 +579,7 @@ enum MCPTools {
 
         default:
             if let out = try await callMore(name, args, model: model, who: who, draft: draft) { return out }
+            if let out = try await callRecording(name, args, model: model, who: who) { return out }
             throw MCPToolError("No tool called \(name).")
         }
     }
