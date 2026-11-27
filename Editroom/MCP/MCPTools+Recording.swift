@@ -16,7 +16,7 @@ extension MCPTools {
                  "The windows and displays that can be recorded right now: title, app and size for each window (use its label or window_id with start_recording), and the displays. Needs Screen Recording permission on first use.",
                  readOnly: true),
             tool("start_recording", "Record the screen",
-                 "Records a window (or the whole display) to an mp4 beside the project's movies folder, with sound. Give one of window_label (all or part of a window title or app name), window_id or display: true. While it runs, recording_status tells how it's going; stop_recording finishes it. One recording at a time.",
+                 "Records a window (or the whole display) to an mp4 beside the project's movies folder, with sound, and returns its record_id. Give one of window_label (all or part of a window title or app name), window_id or display: true. Several recordings can run at once (different windows); each answers to its record_id. While it runs, recording_status tells how it's going; stop_recording finishes it.",
                  ["window_label": str("Text to match against window titles and app names, e.g. \"Safari\" or \"the clip viewer\"."),
                   "window_id": num("A window_id from list_capture_targets (wins over window_label)."),
                   "display": ["type": "boolean", "description": "Record a whole display instead of a window. Default false."],
@@ -25,10 +25,12 @@ extension MCPTools {
                   "audio": ["type": "boolean", "description": "Capture sound (the app's for a window, the desktop's for a display). Default true."],
                   "cursor": ["type": "boolean", "description": "Show the pointer in the picture. Default true."]]),
             tool("stop_recording", "Stop recording",
-                 "Finishes the recording and writes the file (import says to also bring it into the library, which the default does). Says where the file is.",
-                 ["import": ["type": "boolean", "description": "Add the file to the library so clips can use it. Default true."]]),
+                 "Finishes a recording and writes the file (import says to also bring it into the library, which the default does). Says where the file is. With several running, give the record_id start_recording returned; otherwise, when exactly one is running, it stops that one.",
+                 ["record_id": str("Which take to stop, from start_recording. Optional when only one is running."),
+                  "import": ["type": "boolean", "description": "Add the file to the library so clips can use it. Default true."]]),
             tool("recording_status", "Recording status",
-                 "Whether something is recording, what and for how long — or the file from the last take.",
+                 "Whether something is recording, what and for how long — or the file from the last take. With several running it lists each with its record_id.",
+                 ["record_id": str("Ask about one take, from start_recording. Omit for the overall picture.")],
                  readOnly: true),
         ]
     }
@@ -70,7 +72,7 @@ extension MCPTools {
 
         case "stop_recording":
             do {
-                let out = try await ScreenRecorder.shared.stop()
+                let out = try await ScreenRecorder.shared.stop(recordID: args["record_id"] as? String)
                 var result = out
                 let wantsImport = (args["import"] as? Bool) ?? true
                 if wantsImport, let path = out["file"] as? String {
@@ -87,7 +89,11 @@ extension MCPTools {
             }
 
         case "recording_status":
-            return json(ScreenRecorder.shared.statusJSON())
+            do {
+                return json(try ScreenRecorder.shared.statusJSON(recordID: args["record_id"] as? String))
+            } catch let e as RecorderError {
+                throw MCPToolError(e.message)
+            }
 
         default:
             return nil

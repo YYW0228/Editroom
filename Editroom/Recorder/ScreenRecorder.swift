@@ -461,36 +461,80 @@ struct CaptureTarget: Sendable {
 
 // MARK: - The recorder everything else talks to
 
-/// One recording at a time for now. MainActor so the tools and any later UI agree.
+/// Several recordings at once, each kept under its own id. MainActor so the
+/// tools and any later UI agree.
 @MainActor
 final class ScreenRecorder {
     static let shared = ScreenRecorder()
 
-    private var session: RecordingSession?
+    private var sessions: [String: RecordingSession] = [:]
+    private var order: [String] = [] // start order; the youngest is the default track
     private var starting = false
 
     private init() {}
 
-    var isActive: Bool {
-        guard let session else { return false }
+    private func isActive(_ session: RecordingSession) -> Bool {
         switch session.phase {
         case .starting, .recording, .stopping: return true
         case .finished, .failed: return false
         }
     }
 
-    func statusJSON() -> [String: Any] {
-        if let session, isActive {
+    private func activeIDs() -> [String] {
+        order.filter { sessions[$0].map(isActive) ?? false }
+    }
+
+    var isActive: Bool { !activeIDs().isEmpty }
+
+    /// `recordID` may be the full id or any unique prefix of one (the file
+    /// names and status output show only the first six characters).
+    private func resolve(recordID: String) throws -> String {
+        if sessions[recordID] != nil { return recordID }
+        let hits = order.filter { $0.hasPrefix(recordID) }
+        guard let only = hits.first, hits.count == 1 else {
+            throw RecorderError(hits.isEmpty ? "No recording with id \(recordID)."
+                                             : "Id prefix \(recordID) matches several recordings; give the full id.")
+        }
+        return only
+    }
+
+    /// One track's status with `recordID`, or the aggregate: the old flat shape
+    /// while there is at most one track, a `recordings` list when several.
+    func statusJSON(recordID: String? = nil) throws -> [String: Any] {
+        if let recordID {
+            let id = try resolve(recordID: recordID)
+            var out = flatStatus(sessions[id]!)
+            out["record_id"] = id
+            return out
+        }
+        guard !sessions.isEmpty else { return ["recording": false] }
+        if sessions.count == 1, let only = sessions[order[0]] {
+            var out = flatStatus(only)
+            out["record_id"] = order[0]
+            return out
+        }
+        var recordings: [[String: Any]] = []
+        for id in order {
+            guard let session = sessions[id] else { continue }
+            var entry = session.statusJSON
+            entry["record_id"] = id
+            recordings.append(entry)
+        }
+        return ["recording": isActive, "record_count": activeIDs().count, "recordings": recordings]
+    }
+
+    private func flatStatus(_ session: RecordingSession) -> [String: Any] {
+        if isActive(session) {
             var out = session.statusJSON
             out["started_by"] = session.startedBy
             return out
         }
-        if let session, session.phase == .finished {
+        if session.phase == .finished {
             var out: [String: Any] = ["recording": false, "last_file": session.fileURL.path]
             if let e = session.lastError { out["warning"] = e }
             return out
         }
-        if let session, session.phase == .failed {
+        if session.phase == .failed {
             return ["recording": false, "last_error": session.lastError ?? "The recording failed."]
         }
         return ["recording": false]
@@ -527,7 +571,7 @@ final class ScreenRecorder {
 
     func start(windowID: CGWindowID?, displayID: CGDirectDisplayID?, windowLabel: String?, fps: Int,
                codec: String, audio: Bool, cursor: Bool, startedBy: String) async throws -> [String: Any] {
-        guard !isActive, !starting else { throw RecorderError("A recording is already running; stop_recording first.") }
+        guard !starting else { throw RecorderError("Another start is still in flight; try again in a moment.") }
         starting = true
         defer { starting = false }
         let content = try await Self.contentOrPrompting()
@@ -562,37 +606,71 @@ final class ScreenRecorder {
         guard let found else {
             throw RecorderError("Nothing matched: give a window_label (part of a title or app), a window_id, or display: true. list_capture_targets shows what's open.")
         }
+        for id in activeIDs() {
+            guard let taken = sessions[id] else { continue }
+            if (found.windowID != nil && taken.target.windowID == found.windowID)
+                || (found.displayID != nil && taken.target.displayID == found.displayID) {
+                throw RecorderError("That target is already recording (record_id \(id)).")
+            }
+        }
+        // Retire old finished tracks once the map grows past a handful.
+        while sessions.count > 8,
+              let slot = order.firstIndex(where: { id in sessions[id].map { !isActive($0) } ?? true }) {
+            let retired = order.remove(at: slot)
+            sessions.removeValue(forKey: retired)
+        }
 
+        let id = UUID().uuidString
         let session = RecordingSession(target: found, fps: fps, codec: codec, wantsAudio: audio,
-                                       showsCursor: cursor, fileURL: Self.fileURL(for: found), startedBy: startedBy)
-        self.session = session
+                                       showsCursor: cursor, fileURL: Self.fileURL(for: found, id: id), startedBy: startedBy)
+        sessions[id] = session
+        order.append(id)
         do {
             try await session.start()
         } catch {
-            self.session = nil
+            sessions.removeValue(forKey: id)
+            order.removeAll { $0 == id }
             throw error
         }
-        return session.statusJSON
+        var out = session.statusJSON
+        out["record_id"] = id
+        return out
     }
 
-    func stop() async throws -> [String: Any] {
+    func stop(recordID: String? = nil) async throws -> [String: Any] {
         // A start in flight: give it a beat to settle before saying no.
         while starting {
             do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
         }
-        guard let session, isActive else { throw RecorderError("Nothing is recording.") }
+        let id: String
+        if let recordID {
+            id = try resolve(recordID: recordID)
+        } else {
+            let running = activeIDs()
+            if running.count == 1 {
+                id = running[0]
+            } else if running.isEmpty {
+                throw RecorderError("Nothing is recording.")
+            } else {
+                throw RecorderError("Multiple recordings are running; stop one by its record_id: \(running.joined(separator: ", "))")
+            }
+        }
+        let session = sessions[id]!
         let result: Result<URL, RecorderError> = await withCheckedContinuation { cont in
             session.stop { cont.resume(returning: $0) }
         }
+        sessions.removeValue(forKey: id)
+        order.removeAll { $0 == id }
         switch result {
         case .failure(let error):
             throw error
         case .success(let url):
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int ?? 0
             var out = session.statusJSON
+            out["record_id"] = id
             out["file"] = url.path
             out["bytes"] = size
-            out["recording"] = false
+            out["recording"] = sessions.values.contains { isActive($0) }
             return out
         }
     }
@@ -638,7 +716,9 @@ final class ScreenRecorder {
         }
     }
 
-    static func fileURL(for target: CaptureTarget) -> URL {
+    /// `id` lands in the name so two tracks of the same target started within
+    /// the same second cannot fight over one file.
+    static func fileURL(for target: CaptureTarget, id: String) -> URL {
         let stamp = fileStamp.string(from: Date())
         let base = target.appName.isEmpty ? target.label : target.appName
         let safe = base.replacingOccurrences(of: "/", with: "-").prefix(28)
@@ -646,7 +726,7 @@ final class ScreenRecorder {
             .appendingPathComponent("Editroom Recordings", isDirectory: true)
             ?? FileManager.default.temporaryDirectory
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder.appendingPathComponent("\(safe)-\(stamp).mp4")
+        return folder.appendingPathComponent("\(safe)-\(stamp)-\(id.prefix(6)).mp4")
     }
 
     private static let fileStamp: DateFormatter = {
