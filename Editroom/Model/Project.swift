@@ -104,6 +104,8 @@ struct Clip: Identifiable, Codable, Hashable {
     var grade: ColorGrade?
     /// Size and placement for video, image and solid clips; nil means fitted to the frame.
     var transform: ClipTransform?
+    /// Chroma keying for video clips; nil means the picture is drawn whole.
+    var chromaKey: ChromaKey?
     /// A transition into this clip from the clip that ends where it starts, on the same track.
     var transitionIn: Transition?
     /// A freeze frame: shows the single frame at `sourceStart` for its whole length.
@@ -223,6 +225,42 @@ struct ClipTransform: Codable, Hashable {
 
     var isIdentity: Bool { self == ClipTransform() }
     static let scaleRange = 0.05...10.0
+}
+
+/// Removes one colour from a clip so what's underneath shows through (a green screen).
+struct ChromaKey: Codable, Hashable {
+    /// The colour to remove.
+    var color: RGBA
+    /// How far a colour can be from the key (0...1); everything closer than this disappears.
+    var tolerance = 0.3
+    /// How colours at the edge blend between fully removed and fully kept (0...1).
+    var softness = 0.2
+    /// How much of the background's coloured light is taken off the subject (0...1).
+    var spill = 0.6
+    /// Keep the key colour and drop everything else.
+    var inverted = false
+
+    /// The key colour's ITU-R BT.709 chroma — the blue/orange part of the colour, which is what
+    /// identifies a screen colour whatever its brightness. Matches the kernel's own maths.
+    var chroma: CGPoint {
+        CGPoint(x: 0.5 - 0.168736 * color.r - 0.331264 * color.g + 0.5 * color.b,
+                y: 0.5 + 0.5 * color.r - 0.418688 * color.g - 0.081312 * color.b)
+    }
+
+    /// A named key colour from the MCP tools, or nil for a name that isn't one.
+    static func color(named name: String) -> RGBA? {
+        switch name.lowercased() {
+        case "green": return RGBA(r: 0, g: 1, b: 0, a: 1)
+        case "blue": return RGBA(r: 0, g: 0, b: 1, a: 1)
+        default:
+            var hex = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard hex.hasPrefix("#") else { return nil }
+            hex.removeFirst()
+            guard hex.count == 6, let v = Int(hex, radix: 16) else { return nil }
+            return RGBA(r: Double((v >> 16) & 0xFF) / 255, g: Double((v >> 8) & 0xFF) / 255,
+                        b: Double(v & 0xFF) / 255, a: 1)
+        }
+    }
 }
 
 enum MediaKind: String, Codable { case video, audio, image }

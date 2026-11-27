@@ -177,6 +177,7 @@ final class Exporter: ObservableObject {
                     self.job = nil
                     // The upscaler's frames (a few hundred MB at 4K) aren't kept between exports.
                     Upscaler.shared.purge()
+                    ChromaKeyFilter.shared.purge()
                     if let error {
                         self.state = (error as? ExportJob.Cancelled) != nil ? .idle : .failed(error.localizedDescription)
                     } else {

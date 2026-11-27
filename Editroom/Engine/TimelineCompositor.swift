@@ -47,6 +47,8 @@ struct RenderLayer {
     /// How the source file's picture is encoded; HDR and Log are converted to Rec.709 first.
     let color: SourceColor
     let transform: ClipTransform?
+    /// Chroma keying drawn on the clip: one colour of it is transparent, so what's under the clip shows.
+    let key: ChromaKey?
     /// A video layer's place in its file, for scrubbing from made-ahead frames (nil: not from them).
     let scrub: ScrubSource?
 
@@ -56,6 +58,7 @@ struct RenderLayer {
         self.cube = cube
         self.color = color
         transform = clip.transform.flatMap { $0.isIdentity ? nil : $0 }
+        key = clip.chromaKey
         start = clip.start - plan.leadIn
         end = clip.end + plan.tailOut
         fadeStart = clip.start
@@ -244,6 +247,12 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
                 image = img
             case .color(let color):
                 image = CIImage(color: color).cropped(to: frame)
+            }
+            // Key one colour out while the layer still carries its own pixels, before the frame's
+            // own shaping: its alpha is then what the key made it.
+            if let key = layer.key,
+               let keyed = ChromaKeyFilter.shared.apply(image, key: key, slot: index, context: context) {
+                image = keyed
             }
             if let w = layer.wipe(at: t) {
                 image = image.cropped(to: CGRect(x: 0, y: 0, width: size.width * w, height: size.height))

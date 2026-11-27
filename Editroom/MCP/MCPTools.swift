@@ -98,6 +98,14 @@ enum MCPTools {
                  ["clip_ids": ["type": "array", "items": ["type": "string"]], "look": str("A look from list_looks, a .cube file path, or \"none\"."),
                   "look_intensity": num("0...1."), "exposure": num("Stops, -2...2."), "contrast": num("-50...50."), "saturation": num("-100...100."),
                   "temperature": num("-50...50, negative is cooler."), "tint": num("-50...50, positive is toward magenta.")], required: ["clip_ids"]),
+            tool("set_chroma_key", "Chroma key", "Removes one colour from a video clip — a green or blue screen — so the clip under it on a lower track shows through where that colour was. Leave out what shouldn't change.",
+                 ["clip_ids": ["type": "array", "items": ["type": "string"]],
+                  "color": str("The screen colour: \"green\", \"blue\", or hex like #1AE05A. Default green."),
+                  "tolerance": num("0...1, how close to the screen colour counts as screen (default 0.3). Increase if the subject starts disappearing."),
+                  "softness": num("0...1, how soft the cut edge is (default 0.2)."),
+                  "spill": num("0...1, how much of the screen's colour cast to take off the subject (default 0.6)."),
+                  "inverted": ["type": "boolean", "description": "Keep the screen colour and remove everything else."],
+                  "off": ["type": "boolean", "description": "Take the key off the clips."]], required: ["clip_ids"]),
             tool("list_looks", "List looks", "The built-in looks for set_grade.", readOnly: true),
             tool("set_audio", "Set level and fades", "A clip's sound level, and its fades: a sound clip's fade its sound, a video, photo, title or solid's fade its picture (in from black, out to black).", ["clip_id": str("A clip's id."), "gain_db": num("Sound level in dB, -60...12."), "fade_in": num("Seconds."), "fade_out": num("Seconds.")], required: ["clip_id"]),
             tool("set_transition", "Set transition", "A transition into a clip from the clip that ends where it starts on the same track.", ["clip_id": str("The later clip's id."), "kind": ["type": "string", "enum": ["dissolve", "dipToBlack", "wipe", "none"]], "duration": num("Seconds (default 0.5).")], required: ["clip_id", "kind"]),
@@ -474,6 +482,38 @@ enum MCPTools {
             try await perform(edits, model, who, draft)
             return json(clipsJSON(raw.compactMap(UUID.init(uuidString:)), now()))
 
+        case "set_chroma_key":
+            let raw = args["clip_ids"] as? [String] ?? (args["clip_id"] as? String).map { [$0] } ?? []
+            guard !raw.isEmpty else { throw MCPToolError("clip_ids is needed.") }
+            if let name = args["color"] as? String, ChromaKey.color(named: name) == nil {
+                throw MCPToolError("color is \"green\", \"blue\" or a hex colour like #1AE05A.")
+            }
+            let off = args["off"] as? Bool ?? false
+            var edits: [MagicEdit] = []
+            for s in raw {
+                guard let id = UUID(uuidString: s), let c = p.clip(id) else { throw MCPToolError("No clip with id \(s).") }
+                guard c.kind == .video else { throw MCPToolError("\(p.name(of: c)) isn't a video; the screen colour to remove is only in picture.") }
+                if off {
+                    edits.append(.change(id, "No chroma key") { proj in
+                        if let i = proj.index(of: id) { proj.clips[i].chromaKey = nil }
+                    })
+                    continue
+                }
+                edits.append(.change(id, "Chroma key") { proj in
+                    guard let i = proj.index(of: id) else { return }
+                    var k = proj.clips[i].chromaKey
+                        ?? ChromaKey(color: ChromaKey.color(named: args["color"] as? String ?? "green") ?? RGBA(r: 0, g: 1, b: 0, a: 1))
+                    if let name = args["color"] as? String, let col = ChromaKey.color(named: name) { k.color = col }
+                    if let v = double(args["tolerance"]) { k.tolerance = v.clamped(to: 0...1) }
+                    if let v = double(args["softness"]) { k.softness = v.clamped(to: 0...1) }
+                    if let v = double(args["spill"]) { k.spill = v.clamped(to: 0...1) }
+                    if let inv = args["inverted"] as? Bool { k.inverted = inv }
+                    proj.clips[i].chromaKey = k
+                })
+            }
+            try await perform(edits, model, who, draft)
+            return json(clipsJSON(raw.compactMap(UUID.init(uuidString:)), now()))
+
         case "set_audio":
             let c = try clipArg(args, p)
             var edits: [MagicEdit] = []
@@ -782,6 +822,10 @@ enum MCPTools {
             }
             d["grade"] = gd
         }
+        if let k = c.chromaKey {
+            d["chroma_key"] = ["color": hex(k.color), "tolerance": round3(k.tolerance), "softness": round3(k.softness),
+                               "spill": round3(k.spill), "inverted": k.inverted]
+        }
         return d
     }
 
@@ -846,6 +890,15 @@ extension MCPTools {
                   "reframe_x": num("For a crop: which part to keep, 0 (left) to 1 (right). Default 0.5."),
                   "reframe_y": num("For a crop: 0 (top) to 1 (bottom). Default 0.5."),
                   "wait": ["type": "boolean", "description": "Wait until it's done (up to about 4 minutes) instead of returning straight away."]]),
+            tool("export_batch", "Export batch", "Saves each listed clip on its own, one file per clip, from the clip's own first frame — same settings as export. Files are named <stem>-<clip name>; nothing is overwritten. Handy for handing out the pieces of a cut or re-exporting a few changed shots. Not available while making a Magic edit.",
+                 ["clip_ids": ["type": "array", "items": ["type": "string"], "description": "Ids of the clips to export (from inspect_timeline)."],
+                  "name": str("File name stem (default: the project's); each clip's name is appended."),
+                  "shape": ["type": "string", "enum": ["original", "vertical", "square", "portrait"], "description": "Same as export."],
+                  "height": ["type": "integer", "description": "Output height in pixels, as in export."],
+                  "codec": ["type": "string", "enum": ["h264", "hevc"]], "quality": ["type": "string", "enum": ["high", "web"]],
+                  "include_audio": ["type": "boolean", "description": "Default true."],
+                  "loudness": num("Target loudness in LUFS, as in export."),
+                  "wait": ["type": "boolean", "description": "Wait until every file is done (up to about 4 minutes) instead of returning straight away."]], required: ["clip_ids"]),
             tool("export_status", "Export status", "Exports started from Editroom (by anyone): their files and whether they're waiting, running, done or failed.", readOnly: true),
             tool("search_media", "Search media", "Finds library items by what they show (people, places, things: \"beach\", \"dog\", \"car at night\") and/or what's said in them, with the times in each file. Much quicker than looking at or transcribing each one. Seen and heard on this Mac in the background after import, so a new file may not be searchable yet.",
                  ["shows": str("Words for what's in the shot; every word has to match."), "said": str("Words someone says, in order.")], readOnly: true),
@@ -973,6 +1026,78 @@ extension MCPTools {
                     case .cancelled: out["status"] = "cancelled"; return json(out)
                     default: continue
                     }
+                }
+                out["status"] = "still exporting; export_status says when it's done"
+            }
+            return json(out)
+
+        case "export_batch":
+            if draft != nil { throw MCPToolError("export_batch isn't available while making a Magic edit; the person can export when it's done.") }
+            model.commitLive()
+            let q = model.project
+            let raw = args["clip_ids"] as? [String] ?? (args["clip_id"] as? String).map { [$0] } ?? []
+            guard !raw.isEmpty else { throw MCPToolError("clip_ids is needed.") }
+            var s = ExportSettings()
+            if let shape = args["shape"] as? String {
+                guard let v = ExportSettings.Shape(rawValue: shape) else { throw MCPToolError("shape is original, vertical, square or portrait.") }
+                s.shape = v
+            }
+            if let h = args["height"] as? Int {
+                guard (144...4320).contains(h) else { throw MCPToolError("height is 144…4320.") }
+                s.height = h
+            }
+            if (args["codec"] as? String) == "hevc" { s.codec = .hevc }
+            if (args["quality"] as? String) == "web" { s.quality = .web }
+            if let a = args["include_audio"] as? Bool { s.includeAudio = a }
+            if let l = double(args["loudness"]) {
+                guard (-40...(-5)).contains(l) else { throw MCPToolError("loudness is a LUFS target, -40…-5 (like -14).") }
+                s.loudness = l
+            }
+            // Where the person last exported to, else beside the project, else Movies — same as export.
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            let folder: URL = {
+                if let d = q.exportDir, fm.fileExists(atPath: d, isDirectory: &isDir), isDir.boolValue { return URL(fileURLWithPath: d) }
+                if let f = model.fileURL?.deletingLastPathComponent() { return f }
+                return fm.urls(for: .moviesDirectory, in: .userDomainMask)[0]
+            }()
+            var stem = ((args["name"] as? String) ?? q.exportName ?? model.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            if stem.isEmpty { stem = model.title }
+            var files: [[String: String]] = []
+            for sid in raw {
+                guard let id = UUID(uuidString: sid), let c = q.clip(id) else { throw MCPToolError("No clip with id \(sid).") }
+                guard c.kind != .audio else { throw MCPToolError("\(q.name(of: c)) is a sound clip; export_batch is for picture clips.") }
+                // A one-shot sequence per clip: everything covering the clip's span, shifted to start at zero.
+                let sub = q.cropped(to: (start: c.start, end: c.end))
+                let clipName = q.name(of: c).replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+                var url = folder.appendingPathComponent("\(stem)-\(clipName)." + s.fileExtension)
+                var n = 2
+                while fm.fileExists(atPath: url.path) || model.exports.items.contains(where: { $0.url == url }) {
+                    url = folder.appendingPathComponent("\(stem)-\(clipName) \(n)." + s.fileExtension)
+                    n += 1
+                }
+                model.exports.add(project: sub, media: model.media, settings: s, url: url)
+                files.append(["clip": q.name(of: c), "file": url.path])
+            }
+            var out: [String: Any] = ["files": files, "count": files.count, "status": "started"]
+            if args["wait"] as? Bool == true {
+                let started = Date()
+                while Date().timeIntervalSince(started) < 240 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    var left = 0
+                    var bad: (String, String)? = nil
+                    for f in files {
+                        let u = URL(fileURLWithPath: f["file"] ?? "")
+                        guard let item = model.exports.items.first(where: { $0.url == u }) else { left += 1; continue }
+                        switch item.status {
+                        case .failed(let why): bad = (f["clip"] ?? "?", why)
+                        case .done, .cancelled: break
+                        default: left += 1
+                        }
+                    }
+                    if let bad { throw MCPToolError("The export of \(bad.0) failed: \(bad.1)") }
+                    if left == 0 { out["status"] = "done"; return json(out) }
                 }
                 out["status"] = "still exporting; export_status says when it's done"
             }
