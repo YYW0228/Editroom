@@ -599,7 +599,7 @@ private struct MagicSettings: View {
                         .padding(.vertical, 10)
                     }
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.field))
-                    Text("Endpoints are kept here for Magic to work from. Test asks the server for its list of models; nothing runs an edit through one of these yet.")
+                    Text("Test asks the server for its list of models. The Magic popover's Local AI tab runs edits through the endpoint you pick there.")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.textFaint)
                         .fixedSize(horizontal: false, vertical: true)

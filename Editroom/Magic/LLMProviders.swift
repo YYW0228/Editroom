@@ -24,6 +24,14 @@ struct LLMProvider: Codable, Identifiable, Equatable {
         while base.hasSuffix("/") { base.removeLast() }
         return URL(string: base + "/models")
     }
+
+    /// `<base>/chat/completions`, same trimming — where Magic sends a prompt to work through it.
+    var chatURL: URL? {
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return nil }
+        while base.hasSuffix("/") { base.removeLast() }
+        return URL(string: base + "/chat/completions")
+    }
 }
 
 /// The list of registered endpoints, and the check of whether each one answers.
@@ -64,6 +72,42 @@ struct LLMProvider: Codable, Identifiable, Equatable {
         providers.removeAll { $0.id == provider.id }
     }
 
+    // MARK: The one Magic works through
+
+    /// Which endpoint Magic sends its edits through (Settings > Magic's Local AI tab).
+    /// Empty means "the first one in the list"; a provider that goes away falls back to it too.
+    var selected: LLMProvider? {
+        get {
+            let saved = UserDefaults.standard.string(forKey: Self.selectedKey)
+            return providers.first { $0.id.uuidString == saved } ?? providers.first
+        }
+        set {
+            if let provider = newValue {
+                UserDefaults.standard.set(provider.id.uuidString, forKey: Self.selectedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.selectedKey)
+            }
+        }
+    }
+
+    // MARK: The models it listed, remembered
+
+    private static let modelsKey = "llmProviderModels"
+    private static let selectedKey = "magicProvider"
+
+    /// What the endpoint answered to Test (or Magic's own fetch) last time, keyed by provider id,
+    /// so the Magic tab can show models even before anything asks the server again.
+    func cachedModels(_ provider: LLMProvider) -> [String] {
+        (UserDefaults.standard.dictionary(forKey: Self.modelsKey) as? [String: [String]])?[provider.id.uuidString] ?? []
+    }
+
+    func remember(models: [String], for provider: LLMProvider) {
+        guard !models.isEmpty else { return }
+        var all = (UserDefaults.standard.dictionary(forKey: Self.modelsKey) as? [String: [String]]) ?? [:]
+        all[provider.id.uuidString] = models
+        UserDefaults.standard.set(all, forKey: Self.modelsKey)
+    }
+
     /// Ask the endpoint for its models, the OpenAI way. Never throws: the reason it didn't work
     /// comes back as `Outcome.failed`, ready to show in the row.
     func test(_ provider: LLMProvider) async -> Outcome {
@@ -86,10 +130,13 @@ struct LLMProvider: Codable, Identifiable, Equatable {
             struct Entry: Decodable { let id: String? }
             struct OpenAI: Decodable { let data: [Entry]? }
             if let decoded = try? JSONDecoder().decode(OpenAI.self, from: data), let entries = decoded.data {
-                return .reachable(entries.compactMap { $0.id }.filter { !$0.isEmpty })
+                let names = entries.compactMap { $0.id }.filter { !$0.isEmpty }
+                remember(models: names, for: provider)
+                return .reachable(names)
             }
             struct Plain: Decodable { let models: [String]? }
             if let decoded = try? JSONDecoder().decode(Plain.self, from: data), let names = decoded.models {
+                remember(models: names, for: provider)
                 return .reachable(names)
             }
             return .failed("It answered, but not as a list of models.")

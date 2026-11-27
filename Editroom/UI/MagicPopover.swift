@@ -45,7 +45,21 @@ struct MagicPopover: View {
 
     @ViewBuilder private var content: some View {
         if let kind = ai.tab.kind {
-            if justConnected == kind {
+            if kind == .endpoint {
+                // A registered endpoint needs no app, no install, no connect: if there's one, prompt.
+                if LLMProviderStore.shared.providers.isEmpty {
+                    Centered(logo: AppLogo(kind: kind, size: 36), title: "Add an endpoint",
+                             text: "Local AI works with any model that has a web address — Ollama, LM Studio, vLLM. Add one in Settings, then come back.") {
+                        PillButton(title: "Open Settings", prominent: true) {
+                            close()
+                            model.showAgents = true
+                        }
+                    }
+                } else {
+                    PromptForm(model: model, ai: ai, kind: kind, request: $ai.prompt, hasEdit: hasEdit,
+                               manage: { close(); model.showAgents = true }) { go(kind) }
+                }
+            } else if justConnected == kind {
                 Centered(logo: AppLogo(kind: kind, size: 36), title: "\(kind.name) is connected",
                          text: kind == .claude ? "Tell it what to make. You can disconnect any time in AI Agents."
                                                : "Tell it what to make. To edit from the ChatGPT app as well, quit and reopen it once.") {
@@ -158,6 +172,8 @@ struct MagicPopover: View {
         case .chatgpt: .chatgpt
         // The Claude app's extension; Claude Code when there's no Claude app.
         case .claude: AgentConnect.appURL(AgentConnect.claudeBundleID) != nil ? .claude : .claudeCode
+        // An endpoint is never "connected" through AI Agents; the prompt path never gets here.
+        case .endpoint: .claudeCode
         }
     }
 
@@ -185,7 +201,7 @@ struct MagicPopover: View {
 
     private func go(_ kind: MagicAgent.Kind) {
         close()
-        model.addMagicPrompt(request, tab: kind == .claude ? .claude : .chatgpt)
+        model.addMagicPrompt(request, tab: kind == .claude ? .claude : kind == .chatgpt ? .chatgpt : .endpoint)
         ai.start(request: request, with: kind, model: model)
         request = ""
     }
@@ -246,6 +262,8 @@ struct AppLogo: View {
     let size: CGFloat
 
     private var icon: NSImage? {
+        // An endpoint isn't an app on this Mac: it draws its own mark below.
+        if kind == .endpoint { return nil }
         let ids = kind == .claude ? [AgentConnect.claudeBundleID] : AgentConnect.chatgptBundleIDs
         guard let url = ids.lazy.compactMap(AgentConnect.appURL).first else { return nil }
         return NSWorkspace.shared.icon(forFile: url.path)
@@ -256,11 +274,11 @@ struct AppLogo: View {
             Image(nsImage: icon).resizable().interpolation(.high).frame(width: size, height: size)
         } else {
             RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .fill(kind == .claude ? Color(hex: 0xD97757) : Color(hex: 0xF2F2F0))
+                .fill(kind == .claude ? Color(hex: 0xD97757) : kind == .chatgpt ? Color(hex: 0xF2F2F0) : Color(hex: 0x5B5750))
                 .frame(width: size, height: size)
-                .overlay(Image(systemName: kind == .claude ? "asterisk" : "circle.dashed")
+                .overlay(Image(systemName: kind == .claude ? "asterisk" : kind == .chatgpt ? "circle.dashed" : "cpu")
                     .font(.system(size: size * 0.5, weight: .bold))
-                    .foregroundStyle(kind == .claude ? .white : .black))
+                    .foregroundStyle(kind == .claude || kind == .endpoint ? .white : .black))
         }
     }
 }
@@ -362,14 +380,20 @@ private struct PromptForm: View {
                 // The model, and whose plan it uses, under it.
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 5) {
+                        if kind == .endpoint { ProviderChip() }
                         ModelChip(ai: ai, kind: kind, manage: manage)
-                        EffortChip(ai: ai, kind: kind)
+                        if kind != .endpoint { EffortChip(ai: ai, kind: kind) }
                     }
-                    PlanNote(text: "Uses your \(kind.name) plan")
+                    PlanNote(text: kind == .endpoint ? "Runs on your own machine"
+                                                     : "Uses your \(kind.name) plan")
                 }
                 Spacer()
                 PillButton(title: "Make it", prominent: true, action: go)
                     // Return in the box sends (it's the box's, so the @ list can use it).
+            }
+            // The endpoint's model list comes from what it answered to Test; ask it once if empty.
+            .task(id: kind) {
+                if kind == .endpoint, ai.models(for: .endpoint).isEmpty { await ai.refreshEndpointModels() }
             }
         }
     }
@@ -916,6 +940,32 @@ private struct ChipLabel: View {
         .frame(height: 24)
         .background(Capsule().fill(Theme.ink.opacity(0.07)))
         .contentShape(Capsule())
+    }
+}
+
+/// Which registered endpoint the cut runs through (one of the machines on this network, say).
+private struct ProviderChip: View {
+    @ObservedObject private var llm = LLMProviderStore.shared
+
+    var body: some View {
+        Menu {
+            Picker("Endpoint", selection: Binding(
+                get: { llm.selected?.id },
+                set: { id in
+                    llm.selected = llm.providers.first { $0.id == id }
+                    llm.objectWillChange.send()
+                })) {
+                ForEach(llm.providers) { p in Text(p.name).tag(Optional(p.id)) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            ChipLabel(symbol: "cpu", title: llm.selected?.name ?? "Endpoint")
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Which registered endpoint makes the edit")
     }
 }
 

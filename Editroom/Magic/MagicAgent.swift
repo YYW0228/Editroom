@@ -11,15 +11,25 @@ final class MagicAgent: ObservableObject {
 
     enum Kind: String, CaseIterable, Identifiable {
         case claude, chatgpt
+        /// An endpoint the person registered (Settings > Magic): no app, no CLI, no sign-in —
+        /// Editroom talks to it itself and runs the tools it asks for.
+        case endpoint
         var id: String { rawValue }
-        var name: String { self == .claude ? "Claude" : "ChatGPT" }
+        var name: String { self == .claude ? "Claude" : self == .chatgpt ? "ChatGPT" : "Local AI" }
     }
 
     /// The Magic popover's tabs: an AI, or the built-in cut on this Mac.
     enum Tab: String, CaseIterable, Identifiable {
-        case claude, chatgpt, local
+        case claude, chatgpt, local, endpoint
         var id: String { rawValue }
-        var kind: Kind? { self == .claude ? .claude : self == .chatgpt ? .chatgpt : nil }
+        var kind: Kind? {
+            switch self {
+            case .claude: .claude
+            case .chatgpt: .chatgpt
+            case .endpoint: .endpoint
+            case .local: nil
+            }
+        }
         var name: String { kind?.name ?? "Local" }
     }
 
@@ -55,6 +65,8 @@ final class MagicAgent: ObservableObject {
     private var lastSeconds = 0.0
 
     private var process: Process?
+    /// The endpoint's agent loop, while it's running (the CLIs are stopped via `process`).
+    private var loopTask: Task<Void, Never>?
     private var stopped = false
     private var pending = Data()
     private var errorText = Data()
@@ -73,17 +85,21 @@ final class MagicAgent: ObservableObject {
 
     /// Connected in AI Agents (or from the Magic popover), with AI Agents on.
     func connected(_ kind: Kind) -> Bool {
+        // A registered endpoint needs none of that: an endpoint in Settings is enough.
+        if kind == .endpoint { return !LLMProviderStore.shared.providers.isEmpty }
         let c = AgentConnect.shared
         guard MCPServer.shared.enabled else { return false }
         switch kind {
         case .claude: return c.states[.claude] == .connected || c.states[.claudeCode] == .connected
         case .chatgpt: return c.states[.chatgpt] == .connected
+        case .endpoint: return false
         }
     }
 
     /// The program Magic runs is on this Mac: Claude Code, or the Codex that comes with ChatGPT.
     func runnable(_ kind: Kind) -> Bool {
-        kind == .claude ? AgentConnect.shared.claudeCLI != nil : AgentConnect.shared.codexCLI != nil
+        if kind == .endpoint { return LLMProviderStore.shared.selected != nil }
+        return kind == .claude ? AgentConnect.shared.claudeCLI != nil : AgentConnect.shared.codexCLI != nil
     }
 
     /// The app (or its program) is on this Mac at all.
@@ -91,6 +107,7 @@ final class MagicAgent: ObservableObject {
         switch kind {
         case .claude: return AgentConnect.appURL(AgentConnect.claudeBundleID) != nil || AgentConnect.shared.claudeCLI != nil
         case .chatgpt: return AgentConnect.chatgptBundleIDs.contains { AgentConnect.appURL($0) != nil } || AgentConnect.shared.codexCLI != nil
+        case .endpoint: return true  // nothing to install: it's an address, not a program
         }
     }
 
@@ -120,9 +137,13 @@ final class MagicAgent: ObservableObject {
         }
     }
 
-    /// The models each AI offers. ChatGPT's come from Codex's own list on this Mac.
+    /// The models each AI offers. ChatGPT's come from Codex's own list on this Mac; an endpoint's
+    /// are the ones it listed the last time it was tested.
     func models(for kind: Kind) -> [ModelOption] {
         switch kind {
+        case .endpoint:
+            guard let provider = LLMProviderStore.shared.selected else { return [] }
+            return LLMProviderStore.shared.cachedModels(provider).map { ModelOption(id: $0, name: $0, blurb: "", efforts: [], defaultEffort: "") }
         case .claude:
             let efforts = ["low", "medium", "high", "xhigh", "max"]
             return [
@@ -363,8 +384,12 @@ final class MagicAgent: ObservableObject {
             log("MAGIC AI \(kind.rawValue) isn't connected")
             return
         }
-        let cli: URL? = kind == .claude ? AgentConnect.shared.claudeCLI : AgentConnect.shared.codexCLI
-        guard let cli else { return }
+        let cli: URL? = switch kind {
+        case .claude: AgentConnect.shared.claudeCLI
+        case .chatgpt: AgentConnect.shared.codexCLI
+        case .endpoint: nil  // an endpoint needs no program on this Mac
+        }
+        guard cli != nil || kind == .endpoint else { return }
         self.model = model
         // What they're pointing at, before Magic locks the window and clears the selection.
         let pointers = MagicPointers.now(model)
@@ -378,7 +403,20 @@ final class MagicAgent: ObservableObject {
         started = Date()
         runDetail = modelLabel(for: kind)
         log("MAGIC AI \(kind.rawValue) request \"\(request)\"")
-        Task {
+        loopTask = Task {
+            if kind == .endpoint {
+                // Same stage as the AIs' — hidden draft, thinking show — but Editroom is the agent:
+                // it asks the endpoint directly and runs the tools it asks for (see runEndpoint).
+                guard let provider = LLMProviderStore.shared.selected else { return done() }
+                let d = MCPDraft.open(model.project, model: model)
+                d.playhead = pointers.playhead
+                draft = d
+                status = "\(kind.name) is thinking"
+                MagicThinking.begin(model: model, name: kind.name, color: MCPTools.color(for: "Local AI"))
+                await runEndpoint(request, pointers: pointers, provider: provider)
+                return
+            }
+            guard let cli else { return done() }
             guard await serverReady() else {
                 alert("Couldn't start Magic", "Editroom couldn't open its connection for \(kind.name).")
                 return done()
@@ -401,6 +439,7 @@ final class MagicAgent: ObservableObject {
         stopped = true
         ready = nil
         process?.terminate()
+        loopTask?.cancel()
         if process == nil, running { done() }
     }
 
@@ -453,6 +492,7 @@ final class MagicAgent: ObservableObject {
         case .chatgpt:
             let out = await run(cli, ["login", "status"])
             return out.localizedCaseInsensitiveContains("logged in") && !out.localizedCaseInsensitiveContains("not logged in")
+        case .endpoint: return false  // no sign-in: an endpoint is reached with its key, if it has one
         }
     }
 
@@ -520,6 +560,9 @@ final class MagicAgent: ObservableObject {
             if !model(for: kind).isEmpty { p.arguments! += ["-m", model(for: kind)] }
             if !effort(for: kind).isEmpty { p.arguments! += ["-c", "model_reasoning_effort=\"\(effort(for: kind))\""] }
             p.arguments! += ["-"]
+        case .endpoint:
+            // never launched: an endpoint talks for itself (runEndpoint), with no program on this Mac
+            return
         }
         p.environment = Self.environment
         let input = Pipe(), output = Pipe(), errors = Pipe()
@@ -570,6 +613,7 @@ final class MagicAgent: ObservableObject {
             switch kind {
             case .claude: readClaude(json)
             case .chatgpt: readCodex(json)
+            case .endpoint: break  // an endpoint's answers are read in its own loop, not by the byte pipe
             }
         }
     }
@@ -690,6 +734,132 @@ final class MagicAgent: ObservableObject {
             thinking.handOver()
         }
         play()
+    }
+
+    // MARK: Working through a registered endpoint
+
+    /// What the endpoint isn't given, same guardrails as the CLI path: no unattended whole-cut,
+    /// no importing over the library, no saving over the project, no exporting.
+    private static let endpointSkip: Set<String> = ["auto_edit", "import_media", "save_project", "export"]
+
+    /// The Editroom tools in OpenAI's function form, so a registered endpoint can ask for them.
+    static var endpointTools: [[String: Any]] {
+        MCPTools.definitions.compactMap { d in
+            guard let name = d["name"] as? String, !endpointSkip.contains(name) else { return nil }
+            return [
+                "type": "function",
+                "function": [
+                    "name": name,
+                    "description": d["description"] as? String ?? "",
+                    "parameters": d["inputSchema"] as? [String: Any] ?? ["type": "object", "properties": [String: Any]()],
+                ],
+            ]
+        }
+    }
+
+    /// Asks the endpoint for its model list so the tab has names to show; remembers them.
+    func refreshEndpointModels() async {
+        guard let provider = LLMProviderStore.shared.selected else { return }
+        _ = await LLMProviderStore.shared.test(provider)
+        objectWillChange.send()
+    }
+
+    /// The agent's turn, made of turns: send the brief, run what the model asks for, send the
+    /// answers back, until it answers in words. Every tool runs on the hidden draft, like the AIs'.
+    private func runEndpoint(_ request: String, pointers: MagicPointers?, provider: LLMProvider) async {
+        guard let editor = model, let draft, let url = provider.chatURL else {
+            failure = "Couldn't reach that endpoint. Check it in Settings."; return finish(code: 1)
+        }
+        if models(for: .endpoint).isEmpty { await refreshEndpointModels() }
+        let modelID = model(for: .endpoint)
+        guard !modelID.isEmpty else {
+            failure = "\(provider.name) listed no models to work with. Test it in Settings."; return finish(code: 1)
+        }
+        let ask = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": Self.brief(request: request, project: editor.project, pointers: pointers) + """
+
+             You work with only the tools you've been given here: there is no web search, and no way \
+             to find new media beyond download_media (a direct link you already have). If the edit \
+             wants music the library hasn't got, go without it and say so at the end.
+             """],
+            ["role": "user", "content": ask.isEmpty ? "Go on: make the edit." : ask],
+        ]
+        let tools = Self.endpointTools
+        // Small local models can loop on a tool they misuse; give them a firm finish line.
+        var laps = 0
+        while laps < 40 {
+            laps += 1
+            guard !stopped, !Task.isCancelled else { return }
+            var answer: Data
+            do {
+                var req = URLRequest(url: url, timeoutInterval: 600)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "content-type")
+                if !provider.apiKey.isEmpty { req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "authorization") }
+                req.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "model": modelID, "messages": messages, "tools": tools,
+                    "tool_choice": "auto", "stream": false,
+                ] as [String: Any])
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    failure = "\(provider.name) answered without a status."; break
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    let why = String(decoding: data.prefix(300), as: UTF8.self)
+                    failure = "\(provider.name) replied \(http.statusCode)." + (why.isEmpty ? "" : " \(why)")
+                    break
+                }
+                answer = data
+            } catch {
+                if stopped { return }
+                failure = "Couldn't reach \(provider.name): \(error.localizedDescription)"
+                break
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: answer) as? [String: Any],
+                  let choice = (json["choices"] as? [[String: Any]])?.first,
+                  let message = choice["message"] as? [String: Any] else {
+                failure = "\(provider.name) answered, but not as a chat reply."
+                break
+            }
+            let words = message["content"] as? String ?? ""
+            if !words.isEmpty { lastMessage = words }
+            let calls = message["tool_calls"] as? [[String: Any]] ?? []
+            if calls.isEmpty { break }
+            messages.append(["role": "assistant", "content": words, "tool_calls": calls])
+            for call in calls {
+                guard !stopped, !Task.isCancelled else { return }
+                let fn = call["function"] as? [String: Any] ?? [:]
+                let name = fn["name"] as? String ?? ""
+                var args: [String: Any] = [:]
+                if let s = fn["arguments"] as? String, let d = s.data(using: .utf8),
+                   let decoded = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { args = decoded }
+                toolCalled(name)
+                let content: String
+                do {
+                    content = Self.toolText(try await MCPTools.call(name, args, model: editor, client: nil, draft: draft))
+                } catch {
+                    content = "Error: \(error is MCPToolError ? (error as! MCPToolError).message : error.localizedDescription)"
+                }
+                messages.append(["role": "tool", "tool_call_id": call["id"] as? String ?? "", "content": content])
+            }
+        }
+        if laps >= 40, failure == nil {
+            failure = "\(provider.name) kept going without finishing; it stopped at its limit."
+        }
+        finish(code: failure == nil ? 0 : 1)
+    }
+
+    /// A tool's answer as one string, for the chat: text as said, pictures dropped (a chat tool
+    /// message is text only), and nothing so long it eats the model's context.
+    private static func toolText(_ parts: [[String: Any]]) -> String {
+        var out: [String] = []
+        for part in parts {
+            if part["type"] as? String == "text" { out.append(part["text"] as? String ?? "") }
+            else { out.append("[a picture — local models aren't shown it]") }
+        }
+        let s = out.joined(separator: "\n")
+        return s.isEmpty ? "(empty)" : String(s.prefix(50_000))
     }
 
     private var noteDetail: String {
