@@ -120,3 +120,96 @@ enum PublishPipeline {
         return report
     }
 }
+
+/// An error meant to be shown to the person: the tool wraps it, the sheet
+/// displays it. Message text is the whole of it.
+struct PublishFailure: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
+extension PublishPipeline {
+    /// The whole publish run, shared by the MCP tool and the File ▸ Publish…
+    /// sheet so the two can never drift: make sure the cut is finished, render it
+    /// with the preset's settings, write the sidecar and the queue log, then
+    /// (optionally) run the upload hook. Returns the same dictionary the tool
+    /// reports: status, platform, file, metadata and the hook's report.
+    @MainActor
+    static func publish(model: EditorModel, presetName: String, title rawTitle: String,
+                        description: String = "", tags: [String] = [], category: String = "",
+                        visibility: String = "unlisted", directory: URL? = nil,
+                        hook: String? = nil) async throws -> [String: Any] {
+        model.commitLive()
+        let q = model.project
+        guard !q.clips.isEmpty else { throw PublishFailure("The timeline is empty; nothing to publish.") }
+        let pname = presetName.lowercased()
+        guard let entry = presets.first(where: { $0.name == pname }) else {
+            throw PublishFailure("preset is one of \(names.joined(separator: ", ")); list_publish_presets says what each wants.")
+        }
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.isEmpty ? model.title : trimmed
+        guard ["public", "unlisted", "private"].contains(visibility) else {
+            throw PublishFailure("visibility is public, unlisted or private.")
+        }
+        let s = settings(for: entry.preset)
+        let fm = FileManager.default
+        let folder: URL = try {
+            if let u = directory {
+                do { try fm.createDirectory(at: u, withIntermediateDirectories: true) }
+                catch { throw PublishFailure("Can't make \(u.path): \(error.localizedDescription)") }
+                return u
+            }
+            return defaultFolder()
+        }()
+        guard fm.isWritableFile(atPath: folder.path) else { throw PublishFailure("Can't write to \(folder.path).") }
+        var stem = title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        if stem.isEmpty { stem = model.title }
+        var url = folder.appendingPathComponent("\(stem)-\(entry.name)." + s.fileExtension)
+        var n = 2
+        while fm.fileExists(atPath: url.path) || model.exports.items.contains(where: { $0.url == url }) {
+            url = folder.appendingPathComponent("\(stem)-\(entry.name) \(n)." + s.fileExtension)
+            n += 1
+        }
+        model.exports.add(project: q, media: model.media, settings: s, url: url)
+        // Render before queueing the upload: an uploader wants a finished file.
+        let started = Date()
+        var rendered = false
+        while Date().timeIntervalSince(started) < 240 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let item = model.exports.items.first(where: { $0.url == url }) else { rendered = true; break }
+            switch item.status {
+            case .failed(let why): throw PublishFailure("Rendering failed: \(why)")
+            case .done, .cancelled: rendered = true
+            default: break
+            }
+            if rendered { break }
+        }
+        guard rendered else {
+            return ["status": "still rendering; check export_status or the export pill",
+                    "file": url.path] as [String: Any]
+        }
+        let metaURL = metadataURL(for: url)
+        let meta: [String: Any] = [
+            "platform": entry.preset.label, "preset": entry.name,
+            "title": title, "description": description,
+            "tags": tags, "category": category,
+            "visibility": visibility, "file": url.path,
+            "render": ["height": entry.preset.height, "codec": entry.preset.codec == .h264 ? "h264" : "hevc",
+                       "bitrate_kbps": entry.preset.bitrateKbps, "loudness_lufs": entry.preset.loudness],
+            "created": ISO8601DateFormatter().string(from: Date()),
+        ]
+        do { try writeJSON(meta, to: metaURL) }
+        catch { throw PublishFailure("Rendered \(url.path) but couldn't write the sidecar: \(error.localizedDescription)") }
+        var out: [String: Any] = ["status": "queued", "platform": entry.preset.label, "preset": entry.name,
+                                  "file": url.path, "metadata": metaURL.path]
+        let hookLine = hook?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hookLine, !hookLine.isEmpty {
+            let report = runHook(hookLine, file: url, metadata: metaURL, preset: entry.name, title: title)
+            out["hook"] = report
+            log(meta.merging(["hook": report]) { _, new in new }, in: folder)
+        } else {
+            log(meta, in: folder)
+        }
+        return out
+    }
+}

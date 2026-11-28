@@ -147,6 +147,8 @@ final class EditorModel: ObservableObject {
     @Published private(set) var isDirty = false
     @Published var showExport = false
     @Published var showAgents = false
+    /// File ▸ Publish… (the queue sheet).
+    @Published var showPublish = false
     /// Playback starts over from the beginning when it reaches the end.
     @Published var loop = UserDefaults.standard.bool(forKey: "loopPlayback") {
         didSet { UserDefaults.standard.set(loop, forKey: "loopPlayback") }

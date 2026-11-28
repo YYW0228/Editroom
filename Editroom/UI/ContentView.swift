@@ -98,6 +98,12 @@ struct ContentView: View {
                 .withoutGlass()
             }
             ToolbarItem(placement: .primaryAction) {
+                RecordButton(model: model)
+                    .padding(.trailing, 10)
+                    .id(themes.look)
+            }
+            .withoutGlass()
+            ToolbarItem(placement: .primaryAction) {
                 PillButton(title: "Export", prominent: true) { model.showExport = true }
                     .help("Export (\(ShortcutStore.shared.combos(.export).first?.display ?? "⌘E"))")
                     .padding(.trailing, 10)
@@ -107,6 +113,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $model.showExport) {
             ExportSheet(model: model)
+        }
+        .sheet(isPresented: $model.showPublish) {
+            PublishSheet(model: model)
         }
         // "Manage AI Agents" (and `--show-agents`): Settings, on its Magic tab.
         .onChange(of: model.showAgents) { _, show in

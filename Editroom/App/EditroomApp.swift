@@ -257,6 +257,8 @@ struct EditroomApp: App {
                 Divider()
                 Button("Import Media…") { model.showImportPanel() }.keyboardShortcut(keys.menu(.importMedia))
                 Button("Export…") { model.showExport = true }.keyboardShortcut(keys.menu(.export))
+                Divider()
+                Button("Publish…") { model.showPublish = true }
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }.keyboardShortcut(keys.menu(.undo))

@@ -309,6 +309,8 @@ struct InspectorView: View {
         if !visual.isEmpty { fadeSection(audio.isEmpty ? "Fade" : "Video fade", visual) }
         if !audio.isEmpty { fadeSection(visual.isEmpty ? "Fade" : "Audio fade", audio) }
         if !visual.isEmpty { colorSection(visual) }
+        let keyed = visual.filter { $0.kind == .video }
+        if !keyed.isEmpty { keyingSection(keyed) }
 
     }
 
@@ -614,6 +616,89 @@ struct InspectorView: View {
                 ParamRow(icon: .symbol("circle.dotted"), label: "Intensity", value: grade.lookIntensity * 100, range: 0...100,
                          format: { "\(Int($0.rounded()))%" }, onEditing: done,
                          onChange: { v in live { $0.lookIntensity = v.rounded() / 100 } })
+            }
+        }
+    }
+
+    /// The Keying block: pick a colour (the classic green screen first) and pull
+    /// it out of the picture, with the tolerance, edge and spill-dealing dials.
+    /// Same live-drag plumbing as the Grade section above.
+    @ViewBuilder private func keyingSection(_ clips: [Clip]) -> some View {
+        let ids = Set(clips.map(\.id))
+        let key = clips[0].chromaKey
+        let on = key != nil
+        let live: (@escaping (inout ChromaKey) -> Void) -> Void = { body in
+            model.live(autoCommit: false) { p in
+                for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                    guard var k = p.clips[i].chromaKey else { continue }
+                    body(&k)
+                    p.clips[i].chromaKey = k
+                }
+            }
+        }
+        let done: (Bool) -> Void = { editing in
+            if !editing { model.commitLive() }
+        }
+        InspectorSection("Keying", action: on ? ("Remove", {
+            model.mutate { p in
+                for i in p.clips.indices where ids.contains(p.clips[i].id) { p.clips[i].chromaKey = nil }
+            }
+        }) : nil, marked: on) {
+            if on, let k = key {
+                HStack(spacing: 8) {
+                Image(systemName: "eyedropper.halffull").font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textDim)
+                    .frame(width: 18)
+                Text("Key colour")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 74, alignment: .leading)
+                ColorPicker("", selection: Binding(get: { k.color.color },
+                                                   set: { nc in live { $0.color = RGBA(nc) } }),
+                            supportsOpacity: false)
+                    .labelsHidden()
+                Spacer()
+                Chip(label: "Invert", active: k.inverted) { live { $0.inverted = !k.inverted } }
+                    .transition(.opacity)
+                }
+                .frame(height: 28)
+                ParamRow(icon: .symbol("plus.viewfinder"), label: "Tolerance", value: k.tolerance * 100, range: 0...100,
+                         format: { "\(Int($0.rounded()))%" }, onEditing: done,
+                         onChange: { v in live { $0.tolerance = v / 100 } })
+                ParamRow(icon: .symbol("circle.dotted"), label: "Softness", value: k.softness * 100, range: 0...100,
+                         format: { "\(Int($0.rounded()))%" }, onEditing: done,
+                         onChange: { v in live { $0.softness = v / 100 } })
+                ParamRow(icon: .symbol("drop.halffull"), label: "Spill", value: k.spill * 100, range: 0...100,
+                         format: { "\(Int($0.rounded()))%" }, onEditing: done,
+                         onChange: { v in live { $0.spill = v / 100 } })
+                if k.inverted {
+                    Text("Inverted — keeps the key colour and drops everything else.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textFaint)
+                }
+            } else {
+                Button {
+                    model.mutate { p in
+                        for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                            p.clips[i].chromaKey = ChromaKey(color: ChromaKey.color(named: "green") ?? RGBA(r: 0, g: 1, b: 0, a: 1))
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.circle.dashed").font(.system(size: 11, weight: .medium))
+                        Text("Key Out Colour")
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.1)))
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                Text("Remove one colour from the picture — green or blue screens first.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textFaint)
             }
         }
     }
