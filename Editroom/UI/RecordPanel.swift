@@ -63,14 +63,18 @@ final class RecordUI: ObservableObject {
 }
 
 /// Stops the youngest take and puts the file into the media bin; used by the
-/// toolbar button and the popover's own stop rows alike.
+/// toolbar button and the popover's own stop rows alike. A camera take gives a
+/// second file; both land in one import so the pair stays siblings.
 @MainActor
 func stopRecordingAndImport(_ model: EditorModel) {
     Task {
         do {
             let out = try await ScreenRecorder.shared.stop(recordID: nil)
-            if let path = out["file"] as? String {
-                model.importFiles([URL(fileURLWithPath: path)], offerMatch: false)
+            var urls: [URL] = []
+            if let path = out["file"] as? String { urls.append(URL(fileURLWithPath: path)) }
+            if let path = out["camera_file"] as? String { urls.append(URL(fileURLWithPath: path)) }
+            if !urls.isEmpty {
+                model.importFiles(urls, offerMatch: false)
             }
         } catch let e as RecorderError {
             model.importError = e.message
@@ -145,6 +149,12 @@ struct RecordPanel: View {
     @State private var loading = false
     @State private var starting = false
     @State private var error: String?
+    /// Camera is off by default; when on, the screen take and a second camera
+    /// file start and stop together ("one knob, both tracks").
+    @State private var cameraOn = false
+    @AppStorage("recordCameraDevice") private var cameraDevice = ""   // "" = default, else a camera label
+    @State private var cameras: [String] = []
+    @State private var cameraPermission = "not-determined"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -186,6 +196,23 @@ struct RecordPanel: View {
                     .font(.system(size: 11.5))
             }
 
+            Toggle("Also record camera (second file)", isOn: $cameraOn)
+                .font(.system(size: 11.5))
+            if cameraOn {
+                Picker("", selection: $cameraDevice) {
+                    Text("Default camera").tag("")
+                    ForEach(cameras, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                if cameraPermission == "denied" || cameraPermission == "restricted" {
+                    Text("Camera access is denied. Allow Editroom in System Settings → Privacy & Security → Camera; recording will refuse until you do.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.alert)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if let error {
                 Text(error)
                     .font(.system(size: 11))
@@ -218,6 +245,12 @@ struct RecordPanel: View {
         loading = true
         error = nil
         Task {
+            // Camera facts ride independently of screen permission — the list
+            // and the grant state must show even when window listing throws.
+            let cams = await Task.detached(priority: .utility) { CameraRecorder.describe() }.value
+            let names = cams.compactMap { $0["label"] as? String }
+            let permission = CameraRecorder.permissionText
+            await MainActor.run { cameras = names; cameraPermission = permission }
             do {
                 let out = try await ScreenRecorder.shared.listTargets()
                 var list: [RecordTarget] = []
@@ -258,11 +291,13 @@ struct RecordPanel: View {
         starting = true
         error = nil
         let audio = audio, cursor = cursor
+        let camera = cameraOn ? (cameraDevice.isEmpty ? "default" : cameraDevice) : nil
         Task {
             do {
                 _ = try await ScreenRecorder.shared.start(
                     windowID: t.windowID, displayID: t.displayID, windowLabel: t.windowLabel,
-                    fps: 30, codec: "h264", audio: audio, cursor: cursor, startedBy: "Interface")
+                    fps: 30, codec: "h264", audio: audio, cursor: cursor, startedBy: "Interface",
+                    camera: camera)
                 await MainActor.run { starting = false; shown = false }
             } catch let e as RecorderError {
                 await MainActor.run { error = e.message; starting = false }

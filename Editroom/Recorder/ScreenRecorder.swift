@@ -468,6 +468,8 @@ final class ScreenRecorder {
     static let shared = ScreenRecorder()
 
     private var sessions: [String: RecordingSession] = [:]
+    /// Camera takes ride along under the same record_id as their screen take.
+    private var cameraSessions: [String: CameraRecordingSession] = [:]
     private var order: [String] = [] // start order; the youngest is the default track
     private var starting = false
 
@@ -503,13 +505,13 @@ final class ScreenRecorder {
     func statusJSON(recordID: String? = nil) throws -> [String: Any] {
         if let recordID {
             let id = try resolve(recordID: recordID)
-            var out = flatStatus(sessions[id]!)
+            var out = flatStatus(id: id, session: sessions[id]!)
             out["record_id"] = id
             return out
         }
         guard !sessions.isEmpty else { return ["recording": false] }
         if sessions.count == 1, let only = sessions[order[0]] {
-            var out = flatStatus(only)
+            var out = flatStatus(id: order[0], session: only)
             out["record_id"] = order[0]
             return out
         }
@@ -518,15 +520,17 @@ final class ScreenRecorder {
             guard let session = sessions[id] else { continue }
             var entry = session.statusJSON
             entry["record_id"] = id
+            if let camera = cameraSessions[id]?.statusJSON { entry["camera"] = camera }
             recordings.append(entry)
         }
         return ["recording": isActive, "record_count": activeIDs().count, "recordings": recordings]
     }
 
-    private func flatStatus(_ session: RecordingSession) -> [String: Any] {
+    private func flatStatus(id: String, session: RecordingSession) -> [String: Any] {
         if isActive(session) {
             var out = session.statusJSON
             out["started_by"] = session.startedBy
+            if let camera = cameraSessions[id]?.statusJSON { out["camera"] = camera }
             return out
         }
         if session.phase == .finished {
@@ -566,15 +570,29 @@ final class ScreenRecorder {
                 "height": Int(display.height),
             ])
         }
-        return ["windows": windows, "window_count": visible.count, "displays": displays]
+        let permission = CameraRecorder.permissionText
+        return ["windows": windows, "window_count": visible.count, "displays": displays,
+                "cameras": CameraRecorder.describe(), "camera_count": CameraRecorder.devices().count,
+                "camera_permission": permission]
     }
 
     func start(windowID: CGWindowID?, displayID: CGDirectDisplayID?, windowLabel: String?, fps: Int,
-               codec: String, audio: Bool, cursor: Bool, startedBy: String) async throws -> [String: Any] {
+               codec: String, audio: Bool, cursor: Bool, startedBy: String,
+               camera: String? = nil) async throws -> [String: Any] {
         guard !starting else { throw RecorderError("Another start is still in flight; try again in a moment.") }
         starting = true
         defer { starting = false }
         let content = try await Self.contentOrPrompting()
+
+        // Settle the camera before the screen stream opens: a person who asked
+        // for the camera deserves a clean "no camera" answer, not half a take.
+        var cameraDevice: AVCaptureDevice?
+        if camera != nil {
+            guard await CameraRecorder.requestAccess() else {
+                throw RecorderError("Editroom needs Camera permission to record it: System Settings → Privacy & Security → Camera, allow Editroom, then try again.")
+            }
+            cameraDevice = try CameraRecorder.resolve(camera)
+        }
 
         var found: CaptureTarget?
         func capture(_ window: SCWindow) -> CaptureTarget {
@@ -618,6 +636,7 @@ final class ScreenRecorder {
               let slot = order.firstIndex(where: { id in sessions[id].map { !isActive($0) } ?? true }) {
             let retired = order.remove(at: slot)
             sessions.removeValue(forKey: retired)
+            cameraSessions.removeValue(forKey: retired)
         }
 
         let id = UUID().uuidString
@@ -632,8 +651,27 @@ final class ScreenRecorder {
             order.removeAll { $0 == id }
             throw error
         }
+        if let cameraDevice {
+            let cameraSession = CameraRecordingSession(device: cameraDevice, fps: fps, codec: codec,
+                                                       wantsMic: true, fileURL: Self.cameraFileURL(id: id),
+                                                       startedBy: startedBy)
+            do {
+                try await cameraSession.start()
+            } catch {
+                // One knob, both tracks: if the camera won't roll, hand the
+                // screen take back too rather than leave a half promise.
+                _ = await withCheckedContinuation { (cont: CheckedContinuation<Result<URL, RecorderError>, Never>) in
+                    session.stop(then: cont.resume)
+                }
+                sessions.removeValue(forKey: id)
+                order.removeAll { $0 == id }
+                throw error
+            }
+            cameraSessions[id] = cameraSession
+        }
         var out = session.statusJSON
         out["record_id"] = id
+        if let camera = cameraSessions[id]?.statusJSON { out["camera_started"] = camera["target"] }
         return out
     }
 
@@ -656,6 +694,13 @@ final class ScreenRecorder {
             }
         }
         let session = sessions[id]!
+        // Kick the camera first so both tracks wind down at once; their files
+        // then cover nearly the same span and line up on the timeline.
+        let cameraTask = cameraSessions.removeValue(forKey: id).map { cameraSession in
+            Task { () -> Result<URL, RecorderError> in
+                await withCheckedContinuation { cont in cameraSession.stop(then: cont.resume) }
+            }
+        }
         let result: Result<URL, RecorderError> = await withCheckedContinuation { cont in
             session.stop { cont.resume(returning: $0) }
         }
@@ -663,6 +708,7 @@ final class ScreenRecorder {
         order.removeAll { $0 == id }
         switch result {
         case .failure(let error):
+            if let cameraTask { _ = await cameraTask.value } // keep the file either way
             throw error
         case .success(let url):
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int ?? 0
@@ -670,6 +716,15 @@ final class ScreenRecorder {
             out["record_id"] = id
             out["file"] = url.path
             out["bytes"] = size
+            if let cameraTask {
+                switch await cameraTask.value {
+                case .success(let cameraURL):
+                    out["camera_file"] = cameraURL.path
+                    out["camera_bytes"] = (try? FileManager.default.attributesOfItem(atPath: cameraURL.path)[.size]) as? Int ?? 0
+                case .failure(let error):
+                    out["camera_warning"] = error.message
+                }
+            }
             out["recording"] = sessions.values.contains { isActive($0) }
             return out
         }
@@ -727,6 +782,17 @@ final class ScreenRecorder {
             ?? FileManager.default.temporaryDirectory
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appendingPathComponent("\(safe)-\(stamp)-\(id.prefix(6)).mp4")
+    }
+
+    /// The camera file sits beside the screen file, same stamp and id suffix,
+    /// so a pair is two adjacent Finder entries.
+    static func cameraFileURL(id: String) -> URL {
+        let stamp = fileStamp.string(from: Date())
+        let folder = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Editroom Recordings", isDirectory: true)
+            ?? FileManager.default.temporaryDirectory
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("Camera-\(stamp)-\(id.prefix(6)).mp4")
     }
 
     private static let fileStamp: DateFormatter = {

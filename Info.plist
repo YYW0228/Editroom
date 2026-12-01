@@ -40,6 +40,14 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<!-- start_recording's camera knob: the built-in cam plus Continuity cams
+	     (the iPhone-continuity type only enumerates with that key declared). -->
+	<key>NSCameraUsageDescription</key>
+	<string>Records the camera beside the screen when you check &quot;Also record camera&quot;.</string>
+	<key>NSCameraUseContinuityCameraDeviceTypes</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Records the microphone alongside the camera take.</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
