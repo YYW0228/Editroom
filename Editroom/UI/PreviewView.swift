@@ -28,7 +28,7 @@ final class PreviewSurface: NSView {
         // A viewer that has just appeared (full screen, say) starts on the frame already showing.
         if current == nil, let last = model.engine.lastFrame {
             current = last
-            layer?.contents = CVPixelBufferGetIOSurface(last)?.takeUnretainedValue()
+            show(last)
         }
         let l = displayLink(target: self, selector: #selector(step(_:)))
         l.add(to: .main, forMode: .common)
@@ -46,8 +46,23 @@ final class PreviewSurface: NSView {
     private func show(_ buffer: CVPixelBuffer?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.contents = buffer.flatMap { fits($0) ? CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() : nil }
+        let surface = buffer.flatMap { fits($0) ? CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() : nil }
+        if let buffer, let surface { prepareHDR(buffer, surface) }
+        layer?.contents = surface
         CATransaction.commit()
+    }
+
+    private static let hlgSpace = CGColorSpace(name: CGColorSpace.itur_2100_HLG)!.copyPropertyList()
+
+    /// An HDR project's frame (HLG): shown with the screen's extra brightness above white (EDR), as Photos and
+    /// QuickTime show HDR, on any Mac that has some. SDR frames are shown as they always were.
+    private func prepareHDR(_ buffer: CVPixelBuffer, _ surface: IOSurface) {
+        let hlg = (CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String)
+            == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+        if layer?.wantsExtendedDynamicRangeContent != hlg { layer?.wantsExtendedDynamicRangeContent = hlg }
+        guard hlg, let space = Self.hlgSpace else { return }
+        // What the frame's values mean, on the surface the layer shows.
+        IOSurfaceSetValue(surface, kIOSurfaceColorSpace, space)
     }
 
     // Resized to a new shape: the frame showing is hidden if it no longer fits (the new one follows).
@@ -57,12 +72,14 @@ final class PreviewSurface: NSView {
     }
 
     @objc private func step(_ sender: CADisplayLink) {
-        if let buffer = model.engine.pullFrame() {
+        if model.engine.isEmpty {
+            if current != nil {
+                current = nil
+                show(nil)
+            }
+        } else if let buffer = model.engine.pullFrame() {
             current = buffer
             show(buffer)
-        } else if model.engine.isEmpty, current != nil {
-            current = nil
-            layer?.contents = nil
         }
         model.tick()
     }
@@ -76,15 +93,14 @@ struct PreviewSurfaceView: NSViewRepresentable {
 
 struct PreviewView: View {
     @ObservedObject var model: EditorModel
-    @ObservedObject var clock: Clock
     @ObservedObject var source: SourcePreviewState
     @State private var moveStart: (x: Double, y: Double)?
+    @State private var moveEditStart: (x: Bool, y: Bool) = (false, false)
     /// Viewer magnification; nil fits the frame to the space available.
     @State private var zoom: Double?
 
     init(model: EditorModel) {
         self.model = model
-        self.clock = model.clock
         self.source = model.sourcePreview
     }
 
@@ -137,7 +153,7 @@ struct PreviewView: View {
                     PreviewSurfaceView(model: model)
                         .frame(width: w, height: h)
                         // Square, as the export is, with its faint edge drawn just outside the picture, not over it.
-                        .overlay(Rectangle().inset(by: -0.5).stroke(Theme.ink.opacity(0.08), lineWidth: 1))
+                        .overlay(Rectangle().inset(by: -0.5).stroke(Theme.ink.opacity(0.05), lineWidth: 1))
                     // Nothing on the timeline yet: say how to start, and take a click as "import". Not while
                     // a Media item is hovered: its frame is drawn underneath, by the player, once skimming rests.
                     if model.project.clips.isEmpty, source.current == nil {
@@ -147,6 +163,10 @@ struct PreviewView: View {
                     // A library item being hover-scrubbed shows here, labelled so it isn't mistaken for the edit.
                     if let s = source.current {
                         SourceFrame(current: s).frame(width: w, height: h)
+                    }
+                    // The picked clip's mask, to size, move and turn, while it's stopped.
+                    if let c = clip, c.isTransformable, let m = c.mask, m.on, !model.isPlaying, source.current == nil {
+                        MaskHandles(model: model, clip: c, mask: m, w: w, h: h)
                     }
                 }
                 .frame(width: w, height: h, alignment: .topLeading)
@@ -169,9 +189,22 @@ struct PreviewView: View {
                                 }
                             } else if c.isTransformable {
                                 let tf = c.transform ?? ClipTransform()
-                                // A zooming clip: framed on the picture all the way in.
-                                if moveStart == nil, tf.zoom != nil { model.showZoomed(c.id) }
-                                if moveStart == nil { moveStart = tf.zoomedOffset }
+                                if moveStart == nil {
+                                    let u = model.playhead - c.start
+                                    let atStartX = tf.xMove.map { u >= -1e-3 && u <= c.duration + 1e-3 && $0.amount(at: u) <= 0.001 } ?? false
+                                    let atStartY = tf.yMove.map { u >= -1e-3 && u <= c.duration + 1e-3 && $0.amount(at: u) <= 0.001 } ?? false
+                                    moveEditStart = (atStartX, atStartY)
+                                    // If parked on the start plateau of an X/Y move, dragging sets its Start framing;
+                                    // otherwise jump to the zoomed/target framing and edit the target X/Y.
+                                    if !atStartX && !atStartY {
+                                        if tf.zoom != nil { model.showZoomed(c.id) }
+                                        else if tf.xMove != nil { model.showAxisTarget(c.id, axis: .x) }
+                                        else if tf.yMove != nil { model.showAxisTarget(c.id, axis: .y) }
+                                    }
+                                    let sx = atStartX ? (tf.xMove?.from ?? tf.zoomedOffset.x) : tf.zoomedOffset.x
+                                    let sy = atStartY ? (tf.yMove?.from ?? tf.zoomedOffset.y) : tf.zoomedOffset.y
+                                    moveStart = (sx, sy)
+                                }
                                 guard let s = moveStart else { return }
                                 var nx = s.x + Double(v.translation.width / w)
                                 var ny = s.y + Double(v.translation.height / h)
@@ -184,23 +217,143 @@ struct PreviewView: View {
                                     nx = min(max(nx, -m), m); ny = min(max(ny, -m), m)
                                 }
                                 let width = Double(model.project.width), height = Double(model.project.height)
+                                let rx = (nx * width).rounded() / width
+                                let ry = (ny * height).rounded() / height
+                                let editStart = moveEditStart
                                 setTransform(c.id) {
-                                    $0.x = (nx * width).rounded() / width
-                                    $0.y = (ny * height).rounded() / height
+                                    if editStart.x, $0.xMove != nil { $0.xMove?.from = rx } else { $0.x = rx }
+                                    if editStart.y, $0.yMove != nil { $0.yMove?.from = ry } else { $0.y = ry }
                                 }
                             }
                         }
                         .onEnded { _ in
                             moveStart = nil
+                            moveEditStart = (false, false)
                             model.commitLive()
                         }
                 )
     }
 }
 
+/// A clip's mask in the viewer: its outline, a dot on each edge to size it (from its middle, snapping to a square),
+/// and a dot in the middle to move it over the picture. They follow the clip as Transform places it.
+private struct MaskHandles: View {
+    let model: EditorModel
+    let clip: Clip
+    let mask: ClipMask
+    let w: CGFloat
+    let h: CGFloat
+    @State private var start: ClipMask?
+
+    /// Where the clip's picture is placed now: its scale, and its offset as a fraction of the frame.
+    private var placed: (scale: CGFloat, dx: CGFloat, dy: CGFloat) {
+        guard let t = clip.transform?.at(model.playhead - clip.start) else { return (1, 0, 0) }
+        return (CGFloat(t.scale), CGFloat(t.x) * w, CGFloat(t.y) * h)
+    }
+
+    /// A point on the clip's picture (fractions of the frame) where it shows in the viewer.
+    private func view(_ px: Double, _ py: Double) -> CGPoint {
+        let p = placed
+        return CGPoint(x: w / 2 + (CGFloat(px) * w - w / 2) * p.scale + p.dx,
+                       y: h / 2 + (CGFloat(py) * h - h / 2) * p.scale + p.dy)
+    }
+
+    /// A point in the mask's own frame (unturned, from its centre, in viewer points at the picture's size) where it shows.
+    private func local(_ lx: CGFloat, _ ly: CGFloat) -> CGPoint {
+        let a = mask.rotation * .pi / 180
+        let rx = lx * cos(a) - ly * sin(a), ry = lx * sin(a) + ly * cos(a)
+        let c = view(mask.x, mask.y), s = placed.scale
+        return CGPoint(x: c.x + rx * s, y: c.y + ry * s)
+    }
+
+    var body: some View {
+        let hw = CGFloat(mask.width) * w / 2, hh = CGFloat(mask.height) * h / 2
+        let square = abs(hw - hh) < 0.25
+        let corners = [local(-hw, -hh), local(hw, -hh), local(hw, hh), local(-hw, hh)]
+        ZStack(alignment: .topLeading) {
+            // A perfect square: solid, in the timeline's snapping yellow.
+            Path { p in p.addLines(corners); p.closeSubpath() }
+                .stroke(square ? snap : Color.white.opacity(0.9), style: StrokeStyle(lineWidth: square ? 1.5 : 1, dash: square ? [] : [4, 3]))
+                .allowsHitTesting(false)
+            // Sizing: each edge from the middle, the opposite edge moving with it.
+            dot(local(hw, 0)) { d in resize(d, dx: 1, dy: 0) }
+            dot(local(-hw, 0)) { d in resize(d, dx: -1, dy: 0) }
+            dot(local(0, hh)) { d in resize(d, dx: 0, dy: 1) }
+            dot(local(0, -hh)) { d in resize(d, dx: 0, dy: -1) }
+            // Moving it over the picture.
+            dot(local(0, 0), ring: true) { d in
+                guard let s = start else { return }
+                let k = placed.scale
+                set { $0.x = s.x + Double(d.width / k / w); $0.y = s.y + Double(d.height / k / h) }
+            }
+        }
+        .frame(width: w, height: h, alignment: .topLeading)
+    }
+
+    /// An edge dragged: the mask grows or shrinks across that way (both edges, from its middle).
+    private func resize(_ d: CGSize, dx: CGFloat, dy: CGFloat) {
+        guard let s = start else { return }
+        let a = s.rotation * .pi / 180, k = placed.scale
+        // The drag in the mask's own (unturned) frame.
+        let lx = (d.width * cos(a) + d.height * sin(a)) / k
+        let ly = (-d.width * sin(a) + d.height * cos(a)) / k
+        // Within 6 points on screen of a square, it's a square (so 100% corners makes a circle).
+        set {
+            if dx != 0 {
+                var nw = min(2, max(0.02, s.width + Double(2 * lx * dx / w)))
+                let square = s.height * Double(h / w)
+                if abs(nw - square) * Double(w * k) < 6 { nw = square }
+                $0.width = nw
+            }
+            if dy != 0 {
+                var nh = min(2, max(0.02, s.height + Double(2 * ly * dy / h)))
+                let square = s.width * Double(w / h)
+                if abs(nh - square) * Double(h * k) < 6 { nh = square }
+                $0.height = nh
+            }
+        }
+    }
+
+    private func set(_ body: @escaping (inout ClipMask) -> Void) {
+        model.live(autoCommit: false) { p in
+            guard let i = p.index(of: clip.id), var m = p.clips[i].mask else { return }
+            body(&m)
+            p.clips[i].mask = m
+        }
+    }
+
+    private let snap = Color(nsColor: Theme.NS.snap)
+
+    private func dot(_ at: CGPoint, ring: Bool = false, drag: @escaping (CGSize) -> Void) -> some View {
+        let square = abs(CGFloat(mask.width) * w - CGFloat(mask.height) * h) < 0.5
+        return ZStack {
+            if ring {
+                Circle().stroke(Color.white, lineWidth: 2).frame(width: 11, height: 11)
+                    .shadow(color: .black.opacity(0.5), radius: 2)
+            } else {
+                RoundedRectangle(cornerRadius: 2).fill(square ? snap : Color.white).frame(width: 9, height: 9)
+                    .shadow(color: .black.opacity(0.5), radius: 2)
+            }
+        }
+        .frame(width: 22, height: 22)
+        .contentShape(Rectangle())
+        .position(at)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .named("viewer"))
+                .onChanged { v in
+                    if start == nil { start = mask }
+                    drag(v.translation)
+                }
+                .onEnded { _ in
+                    start = nil
+                    model.commitLive()
+                })
+    }
+}
+
 struct TransportBar: View {
     @ObservedObject var model: EditorModel
-    @ObservedObject var clock: Clock
+    let clock: Clock
     /// Redraws the times when Show time as changes.
     @ObservedObject private var themes = ThemeStore.shared
     let meters: MeterState
@@ -213,7 +366,7 @@ struct TransportBar: View {
         ZStack {
             HStack(alignment: .center, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    TimecodeField(time: Double(clock.frame) / fps, fps: fps) { model.seek(to: $0) }
+                    LiveTimecodeField(clock: clock, fps: fps) { model.seek(to: $0) }
                     Text("/ " + Timecode.string(model.project.duration, fps: fps))
                         .font(Theme.mono(11.5, .regular))
                         .foregroundStyle(Theme.textFaint)
@@ -363,6 +516,17 @@ private struct EmptyViewerPrompt: View {
             .onTapGesture { if !hasMedia { onImport() } }
             .frame(width: g.size.width, height: g.size.height)
         }
+    }
+}
+
+/// Isolates per-frame `Clock` observation so playback only re-evaluates the timecode text, not `PreviewView` or `TransportBar`.
+private struct LiveTimecodeField: View {
+    @ObservedObject var clock: Clock
+    let fps: Double
+    let onJump: (Double) -> Void
+
+    var body: some View {
+        TimecodeField(time: Double(clock.frame) / fps, fps: fps, onJump: onJump)
     }
 }
 

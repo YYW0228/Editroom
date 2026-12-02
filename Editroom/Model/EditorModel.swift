@@ -26,6 +26,8 @@ final class TimelineViewState: ObservableObject {
     @Published var viewHeight: CGFloat = 300
     /// Set until the timeline has reported its real size and the tracks have been centred in it.
     var needsInitialCentering = true
+    /// Set when a non-empty project is opened so the timeline fits its entire duration once its real width is known.
+    var needsInitialFit = false
 
     static let rowRange: ClosedRange<CGFloat> = 30...110
 }
@@ -60,6 +62,7 @@ final class EditorModel: ObservableObject {
             }
         }
     }
+
     /// Captions picked on the caption track (by `CaptionBlock.id`); picking clips clears them.
     @Published var captionSelection: Set<String> = []
     /// The caption track's header was clicked: the inspector shows the caption style.
@@ -142,7 +145,14 @@ final class EditorModel: ObservableObject {
     @Published var sticky = UserDefaults.standard.bool(forKey: "stickyEdges") {
         didSet { UserDefaults.standard.set(sticky, forKey: "stickyEdges") }
     }
-    @Published private(set) var isPlaying = false
+    nonisolated(unsafe) private var gateActive = false
+    @Published private(set) var isPlaying = false {
+        didSet {
+            guard isPlaying != oldValue else { return }
+            gateActive = isPlaying
+            if isPlaying { PlaybackGate.beginPlayback() } else { PlaybackGate.endPlayback() }
+        }
+    }
     @Published private(set) var fileURL: URL?
     @Published private(set) var isDirty = false
     @Published var showExport = false
@@ -181,7 +191,20 @@ final class EditorModel: ObservableObject {
     private var rebuildPending = false
     private var lastRebuild = 0.0
 
-    init() {
+    /// Which tab this is, for what it keeps between launches (its recovery copy, what it reopens).
+    /// The first tab's is empty, so a project from before tabs reopens in it.
+    let slot: String
+    /// A tab that isn't in front: it doesn't play or rebuild, and holds no decoded frames.
+    private(set) var isBackground: Bool
+    /// What it had open last time is still to be reopened (a tab not looked at since launch waits until it is).
+    private(set) var needsRestore: Bool
+    private var rebuildOnWake = false
+
+    init(slot: String = "", background: Bool = false) {
+        self.slot = slot
+        isBackground = background
+        let args = CommandLine.arguments
+        needsRestore = !args.contains("--selftest") && !args.contains("--open")
         defer { sourcePreview.engine = engine }
         engine.onEnded = { [weak self] in
             guard let self else { return }
@@ -207,6 +230,8 @@ final class EditorModel: ObservableObject {
         // Back from another app: any media saved over there is opened again.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                // A tab behind catches up when it's brought to the front.
+                guard self?.isBackground == false else { return }
                 self?.reloadChangedMedia()
                 Task { await self?.syncFolders() }
             }
@@ -222,6 +247,7 @@ final class EditorModel: ObservableObject {
         }
         media.onStillLoaded = { [weak self] in self?.setNeedsRebuild() }
         media.onReverseReady = { [weak self] in self?.setNeedsRebuild() }
+        media.onEnhanceReady = { [weak self] in self?.setNeedsRebuild() }
         Task {
             await BaseVideo.load()
             self.setNeedsRebuild()
@@ -443,7 +469,8 @@ final class EditorModel: ObservableObject {
                 if let k = args.firstIndex(of: "--transcribe"), args.count > k + 1 {
                     let url = URL(fileURLWithPath: args[k + 1])
                     let t0 = Date()
-                    let t = await Transcripts.transcribe(url)
+                    let heard = await Transcripts.transcribe(url)
+                    let t: Transcript? = { if case .heard(let x) = heard { return x } else { return nil } }()
                     let words = t?.words.map { String(format: "%.2f-%.2f %@", $0.start, $0.end, $0.text) }.joined(separator: " | ") ?? "nil"
                     FileHandle.standardError.write("TRANSCRIBE \(String(format: "%.1f", Date().timeIntervalSince(t0)))s [\(t?.language ?? "-")] \(words)\n".data(using: .utf8)!)
                 }
@@ -497,6 +524,8 @@ final class EditorModel: ObservableObject {
                         var clips = self.makeClips(.asset(a.id), at: 0, videoTrack: v, audioTrack: au)
                         clips += self.makeClips(.asset(a.id), at: a.duration, videoTrack: v, audioTrack: au)
                         self.insert(clips)
+                        // `--handoff-hdr`: in an HDR project.
+                        if args.contains("--handoff-hdr") { self.project.hdr = true }
                         Task { @MainActor in
                             // `--handoff-captions`: with the clips captioned (heard first).
                             if args.contains("--handoff-captions") {
@@ -620,10 +649,10 @@ final class EditorModel: ObservableObject {
             } else if !args.contains("--selftest") {
                 // Files that opened the app have arrived by the time launching ends.
                 for _ in 0..<100 where AppDelegate.shared?.launching == true { try? await Task.sleep(nanoseconds: 20_000_000) }
-                self.restoreLastSession()
+                if !self.isBackground { self.restoreIfNeeded() }
             }
         }
-        if audioScrub { scrubber.warmUp() }
+        if audioScrub, !background { scrubber.warmUp() }
         if !CommandLine.arguments.contains("--selftest") {
             autosaveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.autosaveIfIdle() }
@@ -636,22 +665,43 @@ final class EditorModel: ObservableObject {
     private var autosaveTimer: Timer?
     private var lastEdit = Date.distantPast
     private var lastRecovered: Project?
+    private let autosaveQueue = DispatchQueue(label: "editroom.autosave", qos: .utility)
+    private var autosaveInFlight = false
 
-    /// Unsaved work on an untitled project is kept here, and reopened on the next launch.
-    static var recoveryURL: URL {
+    deinit {
+        if gateActive { PlaybackGate.endPlayback() }
+    }
+
+    /// Unsaved work on an untitled project is kept here, and reopened on the next launch (one for each tab).
+    var recoveryURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Editroom/Recovery", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("Untitled.room")
+        // Test launches (`--open`, `--selftest`) keep theirs apart, so they never touch a real tab's.
+        let args = CommandLine.arguments
+        if args.contains("--open") || args.contains("--selftest") { return dir.appendingPathComponent("Untitled (test).room") }
+        return dir.appendingPathComponent(slot.isEmpty ? "Untitled.room" : "Untitled \(slot).room")
     }
+
+    /// This tab's own name for a setting it keeps between launches.
+    private func slotKey(_ key: String) -> String { slot.isEmpty ? key : key + "." + slot }
 
     /// What to reopen at launch: a project file's path, or "untitled" for the recovery copy.
     private var lastSession: String? {
-        get { UserDefaults.standard.string(forKey: "lastSession") }
+        get { UserDefaults.standard.string(forKey: slotKey("lastSession")) }
         set {
-            guard !CommandLine.arguments.contains("--open") else { return }
-            UserDefaults.standard.set(newValue, forKey: "lastSession")
+            guard !CommandLine.arguments.contains("--open"), !CommandLine.arguments.contains("--selftest") else { return }
+            UserDefaults.standard.set(newValue, forKey: slotKey("lastSession"))
         }
+    }
+
+    /// The tab is closed for good: what it kept for next time goes.
+    func forgetSlot() {
+        try? FileManager.default.removeItem(at: recoveryURL)
+        UserDefaults.standard.removeObject(forKey: slotKey("lastSession"))
+        UserDefaults.standard.removeObject(forKey: slotKey("recoveryFor"))
+        autosaveTimer?.invalidate()
+        autosaveTimer = nil
     }
 
     /// Settings > General > Auto-save. On (the default), a saved project is written in place as you edit.
@@ -660,18 +710,104 @@ final class EditorModel: ObservableObject {
     static var autosaves: Bool { UserDefaults.standard.object(forKey: autosaveKey) as? Bool ?? true }
     /// The project file the recovery copy holds unsaved changes to, when Auto-save is off.
     private var recoveryFor: String? {
-        get { UserDefaults.standard.string(forKey: "recoveryFor") }
-        set { UserDefaults.standard.set(newValue, forKey: "recoveryFor") }
+        get { UserDefaults.standard.string(forKey: slotKey("recoveryFor")) }
+        set {
+            guard !CommandLine.arguments.contains("--open"), !CommandLine.arguments.contains("--selftest") else { return }
+            UserDefaults.standard.set(newValue, forKey: slotKey("recoveryFor"))
+        }
     }
 
     /// Two seconds after the last change, and never in the middle of a drag: a saved project is
     /// saved in place (or, with Auto-save off, kept in the recovery copy), and untitled work goes to the recovery copy.
+    /// Encodes and writes atomically on a background queue so Dropbox/iCloud/disk fsync never stalls playback.
     private func autosaveIfIdle() {
-        guard isDirty, liveSnapshot == nil, Date().timeIntervalSince(lastEdit) > 2 else { return }
-        autosaveNow()
+        guard isDirty, liveSnapshot == nil, !needsRestore, !autosaveInFlight, Date().timeIntervalSince(lastEdit) > 2 else { return }
+        if let url = fileURL, Self.autosaves {
+            // Copies dropped from Photos while it was unsaved go beside the project first.
+            adoptHeldMedia(projectDir: url.deletingLastPathComponent())
+            var saved = project
+            let snapshot = project
+            saved.stampRelativePaths(projectDir: url.deletingLastPathComponent())
+            let removeRecovery = recoveryFor != nil
+            let recURL = recoveryURL
+            autosaveInFlight = true
+            autosaveQueue.async { [weak self] in
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let ok: Bool
+                if let data = try? encoder.encode(SavedDocument(project: saved)) {
+                    ok = (try? data.write(to: url, options: .atomic)) != nil
+                    if ok && removeRecovery { try? FileManager.default.removeItem(at: recURL) }
+                } else {
+                    ok = false
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.autosaveInFlight = false
+                        guard ok else { return }
+                        self.recoveryFor = nil
+                        self.lastRecovered = nil
+                        self.lastSession = url.path
+                        if self.project == snapshot { self.isDirty = false }
+                    }
+                }
+            }
+        } else if let url = fileURL {
+            guard lastRecovered != project else { return }
+            let snapshot = project
+            let recURL = recoveryURL
+            autosaveInFlight = true
+            autosaveQueue.async { [weak self] in
+                let ok: Bool
+                if let data = try? JSONEncoder().encode(SavedDocument(project: snapshot)) {
+                    ok = (try? data.write(to: recURL, options: .atomic)) != nil
+                } else {
+                    ok = false
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.autosaveInFlight = false
+                        guard ok else { return }
+                        self.lastRecovered = snapshot
+                        self.recoveryFor = url.path
+                        self.lastSession = url.path
+                    }
+                }
+            }
+        } else if project.clips.isEmpty && project.assets.isEmpty {
+            let recURL = recoveryURL
+            autosaveQueue.async { try? FileManager.default.removeItem(at: recURL) }
+            if lastSession == "untitled" { lastSession = nil }
+        } else if lastRecovered != project {
+            let snapshot = project
+            let recURL = recoveryURL
+            autosaveInFlight = true
+            autosaveQueue.async { [weak self] in
+                let ok: Bool
+                if let data = try? JSONEncoder().encode(SavedDocument(project: snapshot)) {
+                    ok = (try? data.write(to: recURL, options: .atomic)) != nil
+                } else {
+                    ok = false
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.autosaveInFlight = false
+                        guard ok else { return }
+                        self.lastRecovered = snapshot
+                        self.recoveryFor = nil
+                        self.lastSession = "untitled"
+                    }
+                }
+            }
+        }
     }
 
     func autosaveNow() {
+        // Not reopened yet: what it keeps on disk is left as it is.
+        guard !needsRestore else { return }
         commitLive()
         if let url = fileURL, Self.autosaves {
             guard isDirty else { return }
@@ -681,18 +817,18 @@ final class EditorModel: ObservableObject {
             // Auto-save off: the file is left alone, and the changes wait in the recovery copy.
             guard isDirty, lastRecovered != project else { return }
             if let data = try? JSONEncoder().encode(SavedDocument(project: project)) {
-                try? data.write(to: Self.recoveryURL, options: .atomic)
+                try? data.write(to: recoveryURL, options: .atomic)
                 lastRecovered = project
                 recoveryFor = url.path
                 lastSession = url.path
             }
         } else if project.clips.isEmpty && project.assets.isEmpty {
-            try? FileManager.default.removeItem(at: Self.recoveryURL)
+            try? FileManager.default.removeItem(at: recoveryURL)
             if lastSession == "untitled" { lastSession = nil }
         } else if isDirty, lastRecovered != project {
             let encoder = JSONEncoder()
             if let data = try? encoder.encode(SavedDocument(project: project)) {
-                try? data.write(to: Self.recoveryURL, options: .atomic)
+                try? data.write(to: recoveryURL, options: .atomic)
                 lastRecovered = project
                 recoveryFor = nil
                 lastSession = "untitled"
@@ -702,7 +838,7 @@ final class EditorModel: ObservableObject {
 
     /// Unsaved changes are let go: the recovery copy is removed, and the project counts as unchanged.
     func dropUnsaved() {
-        try? FileManager.default.removeItem(at: Self.recoveryURL)
+        try? FileManager.default.removeItem(at: recoveryURL)
         recoveryFor = nil
         lastRecovered = nil
         isDirty = false
@@ -711,12 +847,16 @@ final class EditorModel: ObservableObject {
 
     /// Opens whatever was being worked on last time: the project file, or untitled work from the
     /// recovery copy. Nothing to reopen leaves the empty project that's already there.
+    func restoreIfNeeded() {
+        guard needsRestore else { return }
+        needsRestore = false
+        restoreLastSession()
+    }
+
     private func restoreLastSession() {
-        // Opened by dropping files on the icon: those start a new project (or are the project), so nothing reopens.
-        guard AppDelegate.shared?.openedAtLaunch != true else { return }
         guard let last = lastSession else { return }
         if last == "untitled" {
-            guard let data = try? Data(contentsOf: Self.recoveryURL),
+            guard let data = try? Data(contentsOf: recoveryURL),
                   let doc = try? JSONDecoder().decode(SavedDocument.self, from: data) else { return }
             load(doc.project, url: nil, offerLocate: true)
             lastRecovered = doc.project
@@ -725,7 +865,7 @@ final class EditorModel: ObservableObject {
             let url = URL(fileURLWithPath: last)
             open(url: url)
             // Unsaved changes to it from last time (Auto-save off) come back, still unsaved.
-            if recoveryFor == last, let data = try? Data(contentsOf: Self.recoveryURL),
+            if recoveryFor == last, let data = try? Data(contentsOf: recoveryURL),
                var doc = try? JSONDecoder().decode(SavedDocument.self, from: data) {
                 doc.project.resolveMovedMedia(projectDir: url.deletingLastPathComponent())
                 load(doc.project, url: url, offerLocate: true)
@@ -748,7 +888,56 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    var title: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
+    var title: String {
+        if needsRestore, let last = lastSession, last != "untitled" { return URL(fileURLWithPath: last).deletingPathExtension().lastPathComponent }
+        return fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
+    }
+    /// For its tab: unsaved changes, including ones waiting in a tab not reopened yet.
+    var showsUnsaved: Bool {
+        guard needsRestore, let last = lastSession else { return isDirty }
+        return last == "untitled" || recoveryFor == last
+    }
+    /// The project file open in this tab (or to be, once it's reopened).
+    var openPath: String? {
+        if needsRestore, let last = lastSession, last != "untitled" { return last }
+        return fileURL?.standardizedFileURL.path
+    }
+    /// Nothing in it: opening something can use this tab rather than a new one.
+    var isBlank: Bool {
+        !needsRestore && fileURL == nil && project.clips.isEmpty && project.assets.isEmpty && (project.folders ?? []).isEmpty
+    }
+
+    // MARK: Tabs in the background
+
+    /// Sent behind another tab: playback stops and the player lets go of its frames and sound.
+    func suspend() {
+        guard !isBackground else { return }
+        if isPlaying { pause() }
+        commitLive()
+        skim(to: nil)
+        sourcePreview.clear()
+        isBackground = true
+        rebuildOnWake = true
+        engine.unload()
+        scrubber.shutDown()
+    }
+
+    /// Brought to the front again: the settings shared by all tabs are read again and the player is rebuilt.
+    func resume() {
+        let d = UserDefaults.standard
+        if let v = d.object(forKey: "skimming") as? Bool, v != skimming { skimming = v }
+        if let v = d.object(forKey: "thumbnails") as? Bool, v != thumbnails { thumbnails = v }
+        if d.bool(forKey: "stickyEdges") != sticky { sticky = d.bool(forKey: "stickyEdges") }
+        if d.bool(forKey: "loopPlayback") != loop { loop = d.bool(forKey: "loopPlayback") }
+        if d.bool(forKey: "audioScrub") != audioScrub { audioScrub = d.bool(forKey: "audioScrub") }
+        guard isBackground else { return }
+        isBackground = false
+        if audioScrub { scrubber.warmUp() }
+        if AppDelegate.shared?.launching != true { restoreIfNeeded() }
+        if rebuildOnWake { rebuildOnWake = false; setNeedsRebuild() }
+        reloadChangedMedia()
+        Task { await syncFolders() }
+    }
     var canUndo: Bool { !undoStack.isEmpty || liveSnapshot != nil }
     var canRedo: Bool { !redoStack.isEmpty }
 
@@ -790,7 +979,13 @@ final class EditorModel: ObservableObject {
         body(&p)
         guard p != project else { return }
         if liveSnapshot == nil { liveSnapshot = project }
+        let gainsChanged = p.audioTracks.count == project.audioTracks.count
+            && zip(p.audioTracks, project.audioTracks).contains { $0.gainDB != $1.gainDB }
         project = p
+        // Track gain drags take effect immediately on `AudioStream` without waiting for the 30ms rebuild timer.
+        if gainsChanged {
+            engine.audio.setTrackGains(Dictionary(uniqueKeysWithValues: project.audioTracks.map { ($0.id, Float(dbToLinear($0.gainDB))) }))
+        }
         isDirty = true
         setNeedsRebuild()
         liveTimer?.invalidate()
@@ -879,8 +1074,9 @@ final class EditorModel: ObservableObject {
             if valid != captionSelection { captionSelection = valid }
         }
         if project.captions == nil { captionsFocused = false }
-        // Muting and soloing are heard at once, not after the rebuild.
+        // Muting, soloing and track gain are heard at once, not after the rebuild.
         engine.audio.setAudible(Dictionary(uniqueKeysWithValues: project.audioTracks.map { ($0.id, project.isAudible($0)) }))
+        engine.audio.setTrackGains(Dictionary(uniqueKeysWithValues: project.audioTracks.map { ($0.id, Float(dbToLinear($0.gainDB))) }))
         let valid = selection.intersection(Set(project.clips.map(\.id)))
         if valid != selection { selection = valid }
         isDirty = true
@@ -900,6 +1096,7 @@ final class EditorModel: ObservableObject {
     }
 
     func setNeedsRebuild() {
+        if isBackground { rebuildOnWake = true; return }
         guard !rebuildPending, !rebuildSuspended else { return }
         rebuildPending = true
         let wait = max(0, 0.03 - (CACurrentMediaTime() - lastRebuild))
@@ -914,26 +1111,41 @@ final class EditorModel: ObservableObject {
         rebuildNow()
     }
 
-    private func rebuildNow() {
+    private func rebuildNow(refreshPlayer: Bool = true) {
         guard rebuildPending else { return }
         rebuildPending = false
+        if isBackground { rebuildOnWake = true; return }
         lastRebuild = CACurrentMediaTime()
-        engine.rebuild(project: project, media: media, at: playhead)
-        if audioScrub { scrubber.prepare(project: project, media: media) }
+        engine.rebuild(project: project, media: media, at: playhead, refresh: refreshPlayer)
+        // Defer full-timeline AudioScrubber re-rendering while actively playing so mute/solo/live edits
+        // don't spin up a background full-length audio decode competing with playback.
+        if audioScrub, !isPlaying { scrubber.prepare(project: project, media: media) }
         if isPlaying && engine.isEmpty { isPlaying = false }
     }
 
     // MARK: Transport
 
+    /// When the viewer last drew (its display link, every screen refresh while the window is on screen).
+    private var lastTick = 0.0
+    /// Space was pressed while the viewer wasn't drawing (the window just opening, say): the clock starts with
+    /// its next tick, so the picture and playhead start with it rather than jumping to catch up.
+    private var startOnTick = false
+
     func tick() {
+        lastTick = CACurrentMediaTime()
+        if startOnTick {
+            startOnTick = false
+            if isPlaying { engine.play(from: playhead) }
+        }
         if isPlaying {
+            let dur = project.duration
+            let span = project.playRange ?? (0, dur)
             // Looping: the engine starts over on its own, with no pause, once it's ready to.
-            engine.loopSpan = loop && project.duration > 0 ? loopSpan : nil
+            engine.loopSpan = loop && dur > 0 ? span : nil
             engine.serviceLoop()
-            playhead = engine.takeWrap() && loop ? loopSpan.start : min(engine.currentTime, max(engine.duration, 0))
+            playhead = engine.takeWrap() && loop ? span.start : min(engine.currentTime, max(engine.duration, 0))
             // Within a frame of the end, or stopped by the player: start over when looping (with a
             // seek, when the engine isn't ready to loop by itself yet).
-            let span = loopSpan
             if loop, !engine.loopsItself, span.end > 0, playhead >= span.end - 1 / project.fps || !engine.isPlaying {
                 playhead = span.start
                 engine.seek(to: span.start)
@@ -1065,7 +1277,7 @@ final class EditorModel: ObservableObject {
             }
             return
         }
-        guard skimming, !isPlaying else { return }
+        guard skimming, !isPlaying, project.duration > 0 else { return }
         let time = min(max(0, project.snapFrame(t)), project.duration)
         guard time != skimTime else { return }
         skimTime = time
@@ -1081,6 +1293,7 @@ final class EditorModel: ObservableObject {
     static let playFromSkimmerKey = "playFromSkimmer"
 
     func play() {
+        sourcePreview.clear()
         if let s = skimTime {
             if UserDefaults.standard.object(forKey: Self.playFromSkimmerKey) as? Bool ?? true {
                 playhead = s
@@ -1102,20 +1315,37 @@ final class EditorModel: ObservableObject {
         }
         // Looping: the start is made ready to follow the end right away.
         engine.loopSpan = loop ? span : nil
-        engine.play()
+        // The window is on screen but the viewer hasn't drawn for a moment (it's only just starting): playing starts
+        // on its next frame instead of now. Hidden behind another app, it plays at once, as before.
+        let onScreen = NSApp.windows.contains { $0.identifier?.rawValue.hasPrefix("main") == true && $0.occlusionState.contains(.visible) }
+        if onScreen, CACurrentMediaTime() - lastTick > 0.1 {
+            startOnTick = true
+        } else {
+            engine.play(from: playhead)
+        }
         isPlaying = true
     }
 
     func pause() {
         guard isPlaying else { return }
+        startOnTick = false
         engine.pause()
         engine.loopSpan = nil
         isPlaying = false
-        playhead = project.snapFrame(engine.currentTime)
-        engine.seek(to: playhead)
+        let raw = engine.currentTime
+        playhead = project.snapFrame(raw)
+        // Skip a redundant exact seek when the viewer is already showing the paused frame — avoids flushing
+        // the hardware decoder and re-decoding from the previous keyframe on large 4K long-GOP files.
+        if abs(engine.shownTime - playhead) > 1.5 / max(project.fps, 1) || engine.seekInFlight {
+            engine.seek(to: playhead)
+        } else {
+            engine.setPausedTime(playhead)
+        }
+        if audioScrub { scrubber.prepare(project: project, media: media) }
     }
 
     func seek(to time: Double) {
+        sourcePreview.clear()
         skimTime = nil
         settleWork?.cancel()
         engine.endScrubFrames()
@@ -1130,6 +1360,7 @@ final class EditorModel: ObservableObject {
     /// Moving the playhead by dragging it: the viewer keeps up with the nearest frame it can show at
     /// once, and the exact frame follows when the drag rests for a moment or stops.
     func scrub(to time: Double) {
+        sourcePreview.clear()
         skimTime = nil
         if isPlaying {
             engine.pause()
@@ -1138,9 +1369,46 @@ final class EditorModel: ObservableObject {
         playhead = max(0, project.snapFrame(time))
         // A frame from the made-ahead ones at once if they're there; the player's own seek otherwise.
         if !engine.showScrubFrame(at: playhead, cache: media.scrubCache) {
+            engine.endScrubFrames()
             engine.seek(to: playhead, fast: true)
+        } else {
+            // Prime audio directly at the scrubbed playhead so pressing Play right after scrubbing is already ready.
+            engine.scheduleAudioPrime(at: playhead, delay: 0.035)
         }
         settleSoon()
+    }
+
+    /// Live-previews a paused edit at `time` (used while dragging keyframe/ramp graph dots): refreshes
+    /// `engine.instruction` without kicking off a competing `AVPlayer` seek, and keeps the viewer on a
+    /// single rendering pipeline throughout the drag so slow drags never flicker between two values.
+    func previewAt(_ time: Double) {
+        skimTime = nil
+        settleWork?.cancel()
+        guard !isPlaying else { return }
+        let target = max(0, project.snapFrame(time))
+        let moved = abs(target - playhead) > 1e-6
+        playhead = target
+        rebuildNow(refreshPlayer: false)
+        if !engine.showScrubFrame(at: playhead, cache: media.scrubCache) {
+            engine.endScrubFrames()
+            engine.seek(to: playhead, fast: moved)
+        }
+    }
+
+    /// Ends a live keyframe/ramp drag and snaps the viewer back to `time` immediately via `ScrubCache`
+    /// while the exact `AVPlayer` frame settles seamlessly in the background.
+    func endPreview(returningTo time: Double) {
+        skimTime = nil
+        settleWork?.cancel()
+        guard !isPlaying else { return }
+        playhead = max(0, project.snapFrame(time))
+        rebuildNow(refreshPlayer: false)
+        if engine.showScrubFrame(at: playhead, cache: media.scrubCache) {
+            engine.settleAfterScrub(to: playhead)
+        } else {
+            engine.endScrubFrames()
+            engine.seek(to: playhead)
+        }
     }
 
     private var settleWork: DispatchWorkItem?
@@ -1286,6 +1554,7 @@ final class EditorModel: ObservableObject {
 
     /// Zooms around the playhead: it keeps its place on screen, or is brought to the centre if it was off screen.
     func setZoom(_ newPPS: CGFloat) {
+        view.needsInitialFit = false
         let old = view.pps
         let pps = min(TimelineViewState.maxPPS, max(minPPS, newPPS))
         guard abs(pps - old) > 1e-9 else { return }
@@ -1676,6 +1945,8 @@ final class EditorModel: ObservableObject {
         generator.videoComposition = built.videoComposition
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
+        // An HDR project's frame as SDR: these go to AI apps and images, which expect it.
+        if p.isHDR, #available(macOS 15, *) { generator.dynamicRangePolicy = .forceSDR }
         if let cg = try? await generator.image(at: CompositionBuilder.time(t)).image, !isBlankFrame(cg) {
             return NSImage(cgImage: cg, size: .zero)
         }
@@ -1957,7 +2228,7 @@ final class EditorModel: ObservableObject {
             guard let i = p.index(of: id) else { return }
             var t = p.clips[i].transform ?? ClipTransform()
             if t.scale <= 1.01 { t.scale = 2 }
-            t.zoom = .starter(ZoomMove.lastMode, length: p.clips[i].duration)
+            t.zoom = .starter(ZoomMove.newMode, length: p.clips[i].duration)
             p.clips[i].transform = t
         }
         showZoomed(id)
@@ -1965,6 +2236,75 @@ final class EditorModel: ObservableObject {
 
     /// Moves the playhead to where a zooming clip is all the way in, so its framing can be set on the
     /// picture it zooms into. Leaves it if it's there already, and never while playing.
+    /// Scale's diamond with several clips picked: a zoom on for all of them (each fitted to its own length), or off
+    /// for all when they all have one, as one step.
+    func toggleZoom(_ ids: [UUID]) {
+        guard ids.count > 1 else { if let id = ids.first { toggleZoom(id) }; return }
+        let clips = ids.compactMap { project.clip($0) }.filter(\.isTransformable)
+        let allOn = clips.allSatisfy { $0.transform?.zoom != nil }
+        let set = Set(clips.map(\.id))
+        mutate { p in
+            for i in p.clips.indices where set.contains(p.clips[i].id) {
+                if allOn {
+                    p.clips[i].transform?.zoom = nil
+                    if p.clips[i].transform?.isIdentity == true { p.clips[i].transform = nil }
+                } else if p.clips[i].transform?.zoom == nil {
+                    var t = p.clips[i].transform ?? ClipTransform()
+                    if t.scale <= 1.01 { t.scale = 2 }
+                    t.zoom = .starter(ZoomMove.newMode, length: p.clips[i].duration)
+                    p.clips[i].transform = t
+                }
+            }
+        }
+    }
+
+    enum TransformAxis { case x, y }
+
+    /// X or Y's diamond: turns an animated move on for one or several clips (each fitted to its own length),
+    /// or off when they all have one, as one undo step. Keeps any existing offset untouched when non-zero;
+    /// when centered (0), nudges the target slightly so the curve immediately shows a visible move.
+    func toggleAxisMove(_ axis: TransformAxis, _ ids: [UUID]) {
+        let clips = ids.compactMap { project.clip($0) }.filter(\.isTransformable)
+        guard !clips.isEmpty else { return }
+        let has: (Clip) -> Bool = { axis == .x ? $0.transform?.xMove != nil : $0.transform?.yMove != nil }
+        let allOn = clips.allSatisfy(has)
+        let set = Set(clips.map(\.id))
+        mutate { p in
+            for i in p.clips.indices where set.contains(p.clips[i].id) {
+                if allOn {
+                    if axis == .x { p.clips[i].transform?.xMove = nil } else { p.clips[i].transform?.yMove = nil }
+                    if p.clips[i].transform?.isIdentity == true { p.clips[i].transform = nil }
+                } else if !has(p.clips[i]) {
+                    var t = p.clips[i].transform ?? ClipTransform()
+                    let cur = axis == .x ? t.x : t.y
+                    let reach = t.axisReach
+                    // Centered clips get a modest starter offset so turning the keyframe on shows a clear ramp;
+                    // already-positioned clips move from 0 to their current offset losslessly.
+                    if abs(cur) < 1e-4, reach > 1e-4 {
+                        let nudge = t.fills ? -min(0.25, reach * 0.5) : min(0.25, reach * 0.5)
+                        if axis == .x { t.x = nudge } else { t.y = nudge }
+                    }
+                    let move = AxisMove.starter(ZoomMove.newMode, from: 0, length: p.clips[i].duration)
+                    if axis == .x { t.xMove = move } else { t.yMove = move }
+                    p.clips[i].transform = t
+                }
+            }
+        }
+        if !allOn, clips.count == 1 { showAxisTarget(clips[0].id, axis: axis) }
+    }
+
+    func showAxisTarget(_ id: UUID, axis: TransformAxis) {
+        guard !isPlaying, let c = project.clip(id) else { return }
+        let move = axis == .x ? c.transform?.xMove : c.transform?.yMove
+        guard let move else {
+            if c.transform?.zoom != nil { showZoomed(id) }
+            return
+        }
+        let u = playhead - c.start
+        if u >= 0, u < c.duration, move.amount(at: u) > 0.999 { return }
+        seek(to: c.start + move.targetTime(length: c.duration))
+    }
+
     func showZoomed(_ id: UUID) {
         guard !isPlaying, let c = project.clip(id), let z = c.transform?.zoom else { return }
         let u = playhead - c.start
@@ -2003,6 +2343,8 @@ final class EditorModel: ObservableObject {
         h.combine(project.captionedClips)
         h.combine(project.captionFixes)
         h.combine(transcriptVersion)
+        // Which of their files have loaded: a project just opened has none yet, and its captions come in as they do.
+        for c in project.captionedClips { h.combine(c.assetID.map { media.soundURL($0) != nil } ?? false) }
         let key = h.finalize()
         if let c = captionCache, c.key == key { return c.blocks }
         let blocks = CaptionLayout.blocks(project) { media.transcript($0.id) }
@@ -2213,28 +2555,159 @@ final class EditorModel: ObservableObject {
 
     // MARK: Copy, paste, duplicate
 
-    /// Copied clips, with times measured from the earliest of them.
-    private(set) var clipboard: [Clip] = []
+    // MARK: Copy and paste properties
+
+    /// A clip's properties copied (⌥⌘C): the clip itself, and its sound when it's a video with its own.
+    @Published private(set) var copiedProperties: (picture: Clip?, sound: Clip?)?
+
+    /// The picked clip to copy from: one clip (a video and its own sound count as one).
+    private var propertiesSource: (picture: Clip?, sound: Clip?)? {
+        let picked = project.clips.filter { selection.contains($0.id) }
+        guard Set(picked.map { $0.linkID ?? $0.id }).count == 1, let first = picked.first else { return nil }
+        let picture = picked.first { $0.kind != .audio }
+        let sound = picked.first { $0.kind == .audio } ?? (picture == nil ? first : nil)
+        return (picture, sound)
+    }
+
+    var canCopyProperties: Bool { propertiesSource != nil }
+    var canPasteProperties: Bool { copiedProperties != nil && !project.unlocked(selection).isEmpty }
+
+    func copyProperties() {
+        guard let s = propertiesSource else { return }
+        copiedProperties = s
+    }
+
+    /// Everything about how a clip looks and sounds onto every picked clip it fits, as one undo step: Transform, Color,
+    /// Hue/Saturation, Levels, Mask, Green Screen, fades and volume. Not speed (it would change lengths) or transitions.
+    func pasteProperties() {
+        guard let copied = copiedProperties else { return }
+        let ids = project.unlocked(selection)
+        guard !ids.isEmpty else { return }
+        mutate { p in
+            for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                var c = p.clips[i]
+                if c.kind == .audio {
+                    guard let s = copied.sound else { continue }
+                    c.gainDB = s.gainDB
+                    c.fadeIn = min(s.fadeIn, c.duration); c.fadeOut = min(s.fadeOut, c.duration)
+                    c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve
+                    c.voiceIsolation = s.voiceIsolation
+                } else if let s = copied.picture {
+                    c.fadeIn = min(s.fadeIn, c.duration); c.fadeOut = min(s.fadeOut, c.duration)
+                    c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve
+                    if c.isTransformable, s.isTransformable {
+                        c.transform = s.transform
+                        c.mask = s.mask
+                    }
+                    let footage = c.kind == .video || c.kind == .image
+                    if footage, s.kind == .video || s.kind == .image {
+                        c.grade = s.grade
+                        c.hueSaturation = s.hueSaturation
+                        c.levels = s.levels
+                        c.greenScreen = s.greenScreen
+                    }
+                }
+                p.clips[i] = c
+            }
+        }
+    }
+
+    /// The picked clips that have anything to reset, or an effect to remove.
+    var canResetProperties: Bool {
+        project.clips.contains { c in
+            selection.contains(c.id) && (c.transform.map { !$0.isIdentity } ?? false || c.fadeIn > 0 || c.fadeOut > 0
+                || c.gainDB != 0 || c.grade.map { !$0.isNeutral } ?? false || c.hueSaturation.map { !$0.isNeutral } ?? false
+                || c.levels.map { !$0.isNeutral } ?? false || c.mask.map { $0 != ClipMask() } ?? false
+                || c.greenScreen.map { $0 != ChromaKey() } ?? false || c.voiceIsolation.map { $0 != VoiceIsolation(on: $0.on) } ?? false)
+        }
+    }
+    var canRemoveEffects: Bool {
+        project.clips.contains { c in
+            selection.contains(c.id) && (c.grade != nil || c.hueSaturation != nil || c.levels != nil || c.mask != nil
+                || c.greenScreen != nil || c.dropShadow != nil || c.voiceIsolation != nil)
+        }
+    }
+
+    /// Every picked clip back to how a new one starts, keeping the effects it has (at their starting values).
+    func resetProperties() {
+        let ids = project.unlocked(selection)
+        mutate { p in
+            for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                var c = p.clips[i]
+                c.transform = nil
+                c.fadeIn = 0; c.fadeOut = 0
+                c.gainDB = 0
+                if c.grade != nil { c.grade = ColorGrade() }
+                if c.hueSaturation != nil { c.hueSaturation = HueSaturation() }
+                if c.levels != nil { c.levels = LevelsAdjust() }
+                if c.mask != nil { c.mask = ClipMask() }
+                if c.greenScreen != nil { c.greenScreen = ChromaKey() }
+                if c.voiceIsolation != nil { c.voiceIsolation = VoiceIsolation() }
+                p.clips[i] = c
+            }
+        }
+    }
+
+    func removeEffects() {
+        let ids = project.unlocked(selection)
+        mutate { p in
+            for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                p.clips[i].grade = nil
+                p.clips[i].hueSaturation = nil
+                p.clips[i].levels = nil
+                p.clips[i].mask = nil
+                p.clips[i].greenScreen = nil
+                p.clips[i].dropShadow = nil
+                p.clips[i].voiceIsolation = nil
+            }
+        }
+    }
+
+    /// A section's values copied from a clip (its ⋯ menu), by the section's name: the whole clip is kept, and pasting
+    /// takes from it only what that section shows.
+    @Published var sectionCopies: [String: Clip] = [:]
+
+    /// Copied clips, shared by every open project so they can be pasted into another tab.
+    struct Clipboard {
+        /// Times measured from the earliest of them.
+        var clips: [Clip] = []
+        /// The media they play, so a project that hasn't got it can add it.
+        var assets: [MediaAsset] = []
+        /// Each clip's track by its place (V1 is 0), for pasting into another project.
+        var trackIndex: [UUID: Int] = [:]
+        /// The project they came from (its editor), where tracks are matched by id.
+        weak var source: EditorModel?
+    }
+    static var clipboard = Clipboard()
+    var clipboard: [Clip] { Self.clipboard.clips }
 
     // MARK: Copy and paste grade
 
-    /// A grade copied from a clip, to paste onto others. Nil inside means the clip had no grade, so
-    /// pasting clears grades.
-    @Published private(set) var copiedGrade: ColorGrade??
+    /// A clip's grade: its Color, Hue/Saturation and Levels together (what "Graded" on the timeline means).
+    struct GradeCopy: Equatable {
+        var color: ColorGrade?
+        var hueSaturation: HueSaturation?
+        var levels: LevelsAdjust?
+        var isEmpty: Bool { color == nil && hueSaturation == nil && levels == nil }
+    }
 
-    /// Selected clips that take a colour grade (everything but sound), on unlocked tracks.
+    /// A grade copied from a clip, to paste onto others. What the clip hadn't got is taken off where it's pasted,
+    /// so they match.
+    @Published private(set) var copiedGrade: GradeCopy?
+
+    /// Selected clips that take a colour grade (video and photos: not sound, titles or solids), on unlocked tracks.
     private var gradableSelection: [Clip] {
         let ids = project.unlocked(selection)
-        return project.clips.filter { ids.contains($0.id) && $0.kind != .audio }
+        return project.clips.filter { ids.contains($0.id) && ($0.kind == .video || $0.kind == .image) }
     }
 
     var canCopyGrade: Bool { gradableSelection.count == 1 }
     var canPasteGrade: Bool { copiedGrade != nil && !gradableSelection.isEmpty }
 
-    /// Copies the selected clip's whole grade: look and its strength, adjustments and wheels.
+    /// Copies the selected clip's grade: its Color (look, adjustments, wheels), Hue/Saturation and Levels.
     func copyGrade() {
         guard let clip = gradableSelection.first else { return }
-        copiedGrade = .some(clip.grade)
+        copiedGrade = GradeCopy(color: clip.grade, hueSaturation: clip.hueSaturation, levels: clip.levels)
     }
 
     /// Gives every selected clip the copied grade, replacing theirs, as one undoable edit.
@@ -2243,7 +2716,11 @@ final class EditorModel: ObservableObject {
         let ids = Set(gradableSelection.map(\.id))
         guard !ids.isEmpty else { return }
         mutate { p in
-            for i in p.clips.indices where ids.contains(p.clips[i].id) { p.clips[i].grade = copied }
+            for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                p.clips[i].grade = copied.color
+                p.clips[i].hueSaturation = copied.hueSaturation
+                p.clips[i].levels = copied.levels
+            }
         }
     }
 
@@ -2255,7 +2732,12 @@ final class EditorModel: ObservableObject {
     func copySelection() {
         let clips = selectedForCopy
         guard let t0 = clips.map(\.start).min() else { return }
-        clipboard = clips.map { c in var c = c; c.start -= t0; return c }
+        let used = Set(clips.compactMap(\.assetID) + clips.compactMap { $0.reversedFrom?.assetID })
+        var index: [UUID: Int] = [:]
+        for c in clips { index[c.id] = project.trackIndex(c.trackID, kind: c.kind.trackKind) }
+        Self.clipboard = Clipboard(clips: clips.map { c in var c = c; c.start -= t0; return c },
+                                   assets: project.assets.filter { used.contains($0.id) },
+                                   trackIndex: index, source: self)
     }
 
     func cutSelection() {
@@ -2266,10 +2748,58 @@ final class EditorModel: ObservableObject {
     /// Pastes at the playhead, on the same tracks, over whatever is there (like Premiere), and moves
     /// the playhead to the end of what was pasted.
     func paste() {
-        let copies = placed(clipboard, at: playhead)
-        guard !copies.isEmpty else { return }
-        insert(copies)
+        let board = Self.clipboard
+        guard !board.clips.isEmpty else { return }
+        if board.source === self {
+            let copies = placed(board.clips, at: playhead)
+            insert(copies)
+            if let end = copies.map(\.end).max() { seek(to: end) }
+            return
+        }
+        // From another project: its media is found here by file, or added to Media (the same files on disk),
+        // and its clips go on the tracks in the same places.
+        commitLive()
+        var map: [UUID: UUID] = [:]
+        var added: [MediaAsset] = []
+        for a in board.assets {
+            if let here = project.assets.first(where: { $0.id == a.id || $0.path == a.path }) {
+                map[a.id] = here.id
+            } else {
+                added.append(a)
+                map[a.id] = a.id
+            }
+        }
+        let clips = board.clips.map { original -> Clip in
+            var c = original
+            if let id = c.assetID { c.assetID = map[id] ?? id }
+            if let r = c.reversedFrom { c.reversedFrom?.assetID = map[r.assetID] ?? r.assetID }
+            let kind = c.kind.trackKind
+            let tracks = project.tracks(kind)
+            if let i = board.trackIndex[original.id], i < tracks.count, !tracks[i].locked {
+                c.trackID = tracks[i].id
+            } else {
+                c.trackID = kind == .video ? TrackToken.newVideo : TrackToken.newAudio
+            }
+            return c
+        }
+        let copies = placed(clips, at: playhead)
+        let ids = Set(copies.map(\.id))
+        mutate { p in
+            p.assets.append(contentsOf: added)
+            p.clips.append(contentsOf: copies)
+            p.materializeTokens()
+            p.resolveOverlaps(keeping: ids)
+        }
+        selection = ids
         if let end = copies.map(\.end).max() { seek(to: end) }
+        if !added.isEmpty {
+            media.expect(added)
+            Task {
+                _ = await media.restore(added)
+                objectWillChange.send()
+                setNeedsRebuild()
+            }
+        }
     }
 
     /// Puts a copy of the selection straight after it, on the same tracks.
@@ -2291,7 +2821,8 @@ final class EditorModel: ObservableObject {
                 c.linkID = links[l]
             }
             c.start += t
-            if project.track(c.trackID) == nil || project.isLocked(c.trackID) {
+            let token = c.trackID == TrackToken.newVideo || c.trackID == TrackToken.newAudio
+            if !token, project.track(c.trackID) == nil || project.isLocked(c.trackID) {
                 let kind = c.kind.trackKind
                 c.trackID = project.tracks(kind).first { !$0.locked }?.id ?? (kind == .video ? TrackToken.newVideo : TrackToken.newAudio)
             }
@@ -2355,10 +2886,29 @@ final class EditorModel: ObservableObject {
     }
 
     /// Sets (or with nil removes) the transition into a clip from the one before it.
+    /// A change to the transition into each of several clips (unlocked ones), as one step.
+    func setTransitions(into ids: Set<UUID>, _ change: @escaping (inout Transition?) -> Void) {
+        let ids = project.unlocked(ids)
+        mutate { p in
+            for i in p.clips.indices where ids.contains(p.clips[i].id) { change(&p.clips[i].transitionIn) }
+            p.makeRoomForTransitions(into: ids)
+        }
+    }
+
     func setTransition(into id: UUID, _ transition: Transition?) {
         mutate { p in
             if let i = p.index(of: id) { p.clips[i].transitionIn = transition }
+            p.makeRoomForTransitions(into: [id])
         }
+    }
+
+    /// After a transition's length is dragged: room made for it where there isn't enough footage.
+    func makeRoomForTransitions(into ids: Set<UUID>) {
+        let ids = project.unlocked(ids)
+        var p = project
+        p.makeRoomForTransitions(into: ids)
+        guard p != project else { return }
+        mutate { $0.makeRoomForTransitions(into: ids) }
     }
 
     /// Puts a dissolve on the cut nearest the playhead, looking at selected clips first.
@@ -2438,10 +2988,20 @@ final class EditorModel: ObservableObject {
     /// Sets the sequence's frame size and rate to a video's (an undoable edit).
     func matchSequence(to asset: MediaAsset) {
         guard asset.kind == .video, asset.width > 0, asset.height > 0 else { return }
+        // Frame size and rate only: HDR is picked by hand (Dynamic range), never by matching an iPhone clip.
         mutate { p in
             p.width = asset.width
             p.height = asset.height
             p.fps = Self.standardFPS(asset.fps)
+            p.settingsLocked = true
+        }
+    }
+
+    /// The sequence in HDR (HLG) or SDR (Rec.709), an undoable edit.
+    func setHDR(_ on: Bool) {
+        guard project.isHDR != on else { return }
+        mutate { p in
+            p.hdr = on ? true : nil
             p.settingsLocked = true
         }
     }
@@ -2498,22 +3058,31 @@ final class EditorModel: ObservableObject {
     static func isProjectFile(_ url: URL) -> Bool { projectExtensions.contains(url.pathExtension.lowercased()) }
 
     /// Files handed to the app from outside: a project opens, anything else is imported.
+    /// Files dropped on this tab: a project opens in a tab of its own, anything else is imported here.
     func handleOpen(_ urls: [URL]) {
-        if let project = urls.first(where: { Self.isProjectFile($0) }) {
-            guard confirmDiscard() else { return }
-            open(url: project)
-        }
+        for project in urls where Self.isProjectFile(project) { Workspace.shared.open(project) }
         let media = urls.filter { !Self.isProjectFile($0) }
         if !media.isEmpty { importFiles(media) }
         NSApp.activate()
     }
 
-    func newProject() {
-        guard confirmDiscard() else { return }
+    /// The project is closed, leaving an empty Untitled one in its place (⌘W on the only tab). Unsaved work
+    /// asks first, as closing a tab does; returns false if that's cancelled.
+    @discardableResult
+    func closeProject() -> Bool {
+        restoreIfNeeded()
+        guard !isBlank else { return true }
+        guard confirmDiscard() else { return false }
         load(Project(), url: nil)
-        try? FileManager.default.removeItem(at: Self.recoveryURL)
+        try? FileManager.default.removeItem(at: recoveryURL)
+        recoveryFor = nil
+        lastRecovered = nil
         lastSession = nil
+        return true
     }
+
+    /// File > New: a new tab.
+    func newProject() { Workspace.shared.newTab() }
 
     // MARK: Recent projects
 
@@ -2533,8 +3102,7 @@ final class EditorModel: ObservableObject {
             importError = "“\(url.lastPathComponent)” can't be found. It may have been moved or deleted."
             return
         }
-        guard confirmDiscard() else { return }
-        open(url: url)
+        Workspace.shared.open(url)
     }
 
     func clearRecents() {
@@ -2543,11 +3111,10 @@ final class EditorModel: ObservableObject {
     }
 
     func openProject() {
-        guard confirmDiscard() else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.projectExtensions.compactMap { UTType(filenameExtension: $0) }
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        open(url: url)
+        Workspace.shared.open(url)
     }
 
     func save() {
@@ -2578,7 +3145,7 @@ final class EditorModel: ObservableObject {
             var saved = project
             saved.stampRelativePaths(projectDir: url.deletingLastPathComponent())
             try encoder.encode(SavedDocument(project: saved)).write(to: url, options: .atomic)
-            if fileURL == nil || recoveryFor != nil { try? FileManager.default.removeItem(at: Self.recoveryURL) }
+            if fileURL == nil || recoveryFor != nil { try? FileManager.default.removeItem(at: recoveryURL) }
             recoveryFor = nil
             lastRecovered = nil
             fileURL = url
@@ -2590,6 +3157,8 @@ final class EditorModel: ObservableObject {
     }
 
     func load(_ p: Project, url: URL?, offerLocate: Bool = false) {
+        // Something's open now: what was open last time isn't reopened over it.
+        needsRestore = false
         if isPlaying { pause() }
         commitLive()
         undoStack.removeAll()
@@ -2609,7 +3178,14 @@ final class EditorModel: ObservableObject {
         project = p
         fileURL = url
         isDirty = false
-        setView(scrollX: 0)
+        if p.duration > 0 {
+            // Fit the entire timeline and its contents on open (and re-fit once the window reports its real width).
+            view.needsInitialFit = true
+            zoomToFit()
+        } else {
+            view.needsInitialFit = false
+            setView(pps: 80, scrollX: 0)
+        }
         fitRows()
         setNeedsRebuild()
         Task {

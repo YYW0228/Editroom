@@ -3,15 +3,16 @@
   <channel>
     <title>Editroom</title>
     <item>
-      <title>Version 1.0.10</title>
-      <pubDate>Thu, 26 Nov 2026 19:32:05 +0000</pubDate>
-      <sparkle:version>11</sparkle:version>
-      <sparkle:shortVersionString>1.0.10</sparkle:shortVersionString>
+      <title>Version 1.2.5</title>
+      <pubDate>Wed, 02 Dec 2026 01:53:07 +0000</pubDate>
+      <sparkle:version>26</sparkle:version>
+      <sparkle:shortVersionString>1.2.5</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.0.10</link>
-      <changes><![CDATA[Fixed audio playback bug when using Bluetooth headphones.
-Fixed timeline bugs when moving clips with linked audio.]]></changes>
-      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.0.10/Editroom.dmg" sparkle:edSignature="yVK0J+/yPkdIHl+T1STz7tfuaqF9O4UT3F4n+JeW/AcS/xuQWg+zX1hkKxqeRl3nwqMKMS6ToaSvIsmKLJn9CA==" length="12238242" type="application/octet-stream"/>
+      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.2.5</link>
+      <changes><![CDATA[Fixed opening audio frames getting clipped when pressing Play after pausing or scrubbing, including on Apple Studio Display and external speakers
+Fixed the playhead and viewer briefly jumping back when jumping to a cut (Up/Down) and immediately pressing Play
+Improved audio/video start synchronization so picture and sound launch together cleanly on busy timelines]]></changes>
+      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.2.5/Editroom.dmg" sparkle:edSignature="//AdF2+mXWjMAbiB/oBkrI434DXYUH/bfHeG4CjkrZxwmMiSY9hyb34soxODyAqhiTylf6KFlqHl8FVf44ybAQ==" length="13643412" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>

@@ -105,10 +105,11 @@ struct KeyCombo: Codable, Hashable {
 /// Everything that has a keyboard shortcut.
 enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
     case new, open, save, saveAs, importMedia, export
+    case closeTab, previousTab, nextTab
     case undo, redo
     case playPause, stepBack, stepForward, previousEdit, nextEdit, goToStart, goToEnd, loop, fullScreenViewer
     case selectTool, cutTool
-    case split, addDissolve, detachAudio, duplicate, freezeFrame, reverse, copyGrade, pasteGrade, delete, rippleDelete, rippleTrimStart, rippleTrimEnd, addText, revealInMedia
+    case split, addDissolve, detachAudio, duplicate, freezeFrame, reverse, copyProperties, pasteProperties, copyGrade, pasteGrade, delete, rippleDelete, rippleTrimStart, rippleTrimEnd, addText, revealInMedia
     case addMarker, setIn, setOut, clearInOut
     case zoomIn, zoomOut, zoomToFit, snapping, sticky, skimming, audioScrubbing
 
@@ -122,6 +123,9 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .saveAs: "Save As…"
         case .importMedia: "Import Media…"
         case .export: "Export…"
+        case .closeTab: "Close"
+        case .previousTab: "Show Previous Tab"
+        case .nextTab: "Show Next Tab"
         case .undo: "Undo"
         case .redo: "Redo"
         case .playPause: "Play / Pause"
@@ -141,6 +145,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .duplicate: "Duplicate"
         case .freezeFrame: "Freeze Frame"
         case .reverse: "Reverse"
+        case .copyProperties: "Copy Properties"
+        case .pasteProperties: "Paste Properties"
         case .copyGrade: "Copy Grade"
         case .pasteGrade: "Paste Grade"
         case .delete: "Delete"
@@ -164,16 +170,17 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
     }
 
     enum Group: String, CaseIterable {
-        case file = "File", edit = "Edit", playback = "Playback", tools = "Tools", clip = "Clip", mark = "Mark", view = "View"
+        case file = "File", tabs = "Tabs", edit = "Edit", playback = "Playback", tools = "Tools", clip = "Clip", mark = "Mark", view = "View"
     }
 
     var group: Group {
         switch self {
         case .new, .open, .save, .saveAs, .importMedia, .export: .file
+        case .closeTab, .previousTab, .nextTab: .tabs
         case .undo, .redo: .edit
         case .playPause, .stepBack, .stepForward, .previousEdit, .nextEdit, .goToStart, .goToEnd, .loop, .fullScreenViewer: .playback
         case .selectTool, .cutTool: .tools
-        case .split, .addDissolve, .detachAudio, .duplicate, .freezeFrame, .reverse, .copyGrade, .pasteGrade, .delete, .rippleDelete, .rippleTrimStart, .rippleTrimEnd, .addText, .revealInMedia: .clip
+        case .split, .addDissolve, .detachAudio, .duplicate, .freezeFrame, .reverse, .copyProperties, .pasteProperties, .copyGrade, .pasteGrade, .delete, .rippleDelete, .rippleTrimStart, .rippleTrimEnd, .addText, .revealInMedia: .clip
         case .addMarker, .setIn, .setOut, .clearInOut: .mark
         case .zoomIn, .zoomOut, .zoomToFit, .snapping, .sticky, .skimming, .audioScrubbing: .view
         }
@@ -190,12 +197,16 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
 
     var defaults: [KeyCombo] {
         switch self {
-        case .new: [.cmd("n")]
+        // A new project opens in a tab of its own: ⌘T too, as for a new tab in Safari.
+        case .new: [.cmd("n"), .cmd("t")]
         case .open: [.cmd("o")]
         case .save: [.cmd("s")]
         case .saveAs: [.cmd("s", shift: true)]
         case .importMedia: [.cmd("i")]
         case .export: [.cmd("e")]
+        case .closeTab: [.cmd("w")]
+        case .previousTab: [.cmd("[", shift: true)]
+        case .nextTab: [.cmd("]", shift: true)]
         case .undo: [.cmd("z")]
         case .redo: [.cmd("z", shift: true)]
         case .playPause: [KeyCombo("space")]
@@ -215,15 +226,19 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .duplicate: [.cmd("d", shift: true)]
         case .freezeFrame: [KeyCombo("f", option: true)]
         case .reverse: [KeyCombo("r", option: true)]
-        case .copyGrade: [.cmd("c", option: true)]
-        case .pasteGrade: [.cmd("v", option: true)]
+        // As in Final Cut (Paste Attributes); Copy and Paste Grade have no shortcut unless one's set.
+        case .copyProperties: [.cmd("c", option: true)]
+        case .pasteProperties: [.cmd("v", option: true)]
+        case .copyGrade: [.cmd("c", shift: true)]
+        case .pasteGrade: [.cmd("v", shift: true)]
         case .delete: [KeyCombo("delete"), KeyCombo("forwardDelete")]
         case .rippleDelete: [KeyCombo("delete", shift: true), KeyCombo("forwardDelete", shift: true)]
         case .rippleTrimStart: [KeyCombo("q")]
         case .rippleTrimEnd: [KeyCombo("w")]
         // As in Final Cut Pro (Reveal in Browser).
         case .revealInMedia: [KeyCombo("f", shift: true)]
-        case .addText: [.cmd("t")]
+        // ⌃T, as in Final Cut Pro (⌘T is New).
+        case .addText: [KeyCombo("t", control: true)]
         case .addMarker: [KeyCombo("m")]
         case .setIn: [KeyCombo("i")]
         case .setOut: [KeyCombo("o")]
@@ -262,9 +277,10 @@ final class ShortcutStore: ObservableObject {
     /// For the action's menu item: its first shortcut.
     func menu(_ a: ShortcutAction) -> KeyboardShortcut? {
         guard let c = combos(a).first else { return nil }
-        // Plain Delete, Space, arrows and the like stay with the editor window (KeyCommands): as a menu
-        // shortcut, ⌫ in Settings or a sheet would delete clips.
-        if !c.command, !c.control, !c.option, c.key.count > 1 { return nil }
+        // Space, arrows and the like stay with the editor window (KeyCommands). Delete and Ripple Delete show theirs (⌫,
+        // ⇧⌫), so people can find them: typed in a text field, or in Settings or a sheet, those go to it, not the menu
+        // (ContentView's key handling), so they never delete clips from there.
+        if !c.command, !c.control, !c.option, c.key.count > 1, a != .delete, a != .rippleDelete { return nil }
         return c.keyboardShortcut
     }
 

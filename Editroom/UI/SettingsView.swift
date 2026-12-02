@@ -38,13 +38,8 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity)
             Divider().overlay(Theme.stroke)
 
+            // Each tab is a page: its title is the first thing in it and scrolls away with the rest.
             VStack(alignment: .leading, spacing: 0) {
-                Text(tab.rawValue)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 20)
-                    .padding(.bottom, 4)
                 switch tab {
                 case .general: GeneralSettings()
                 case .shortcuts: ShortcutSettings()
@@ -81,6 +76,19 @@ struct SettingsView: View {
     }
 }
 
+/// A settings page's name, at the top of what scrolls (the tab above already says where you are).
+private struct PageTitle: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text)
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(Theme.text)
+            .padding(.top, 4)
+            .padding(.bottom, 16)
+    }
+}
+
 private struct SectionLabel: View {
     let text: String
     var body: some View {
@@ -96,8 +104,12 @@ private struct GeneralSettings: View {
     @ObservedObject var themes = ThemeStore.shared
     @AppStorage(MediaLayout.key) private var mediaLayout = MediaLayout.thumbnails
     @AppStorage(EditorModel.autosaveKey) private var autosave = true
+    @AppStorage(FCPXMLExporter.enabledKey) private var fcpxmlExport = false
 
     var body: some View {
+        ScrollView {
+        VStack(alignment: .leading, spacing: 0) {
+        PageTitle("General")
         VStack(alignment: .leading, spacing: 18) {
             SettingsSection("Theme") {
                 HStack(alignment: .top, spacing: 10) {
@@ -129,10 +141,69 @@ private struct GeneralSettings: View {
                         .tint(Theme.accent)
                 }
             }
+            SettingsSection("Transcription") {
+                SpeechLanguageRow()
+            }
+            SettingsSection("Export") {
+                SettingsRow("FCPXML timeline", detail: "Adds FCPXML (.fcpxml) to the Export format list for Final Cut Pro and DaVinci Resolve.") {
+                    Toggle("", isOn: $fcpxmlExport)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .tint(Theme.accent)
+                }
+            }
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 14)
-        .padding(.bottom, 22)
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
+        }
+    }
+}
+
+/// The language what's said in clips is heard in (captions, cutting by what's said, search, AI apps): the Mac's
+/// own by default, or one picked here. Languages this Mac can't hear are said, not guessed at.
+private struct SpeechLanguageRow: View {
+    @AppStorage(Transcripts.languageKey) private var chosen = ""
+    @State private var languages: [Locale] = []
+    @State private var unavailable: [String] = []
+
+    private static func name(_ l: Locale) -> String { Locale.current.localizedString(forIdentifier: l.identifier) ?? l.identifier }
+    private var macLanguage: String {
+        Locale.current.localizedString(forLanguageCode: Locale.current.language.languageCode?.identifier ?? "") ?? "your Mac's"
+    }
+
+    private var detail: String {
+        var lines = [chosen.isEmpty ? "Automatic uses your Mac's language (\(macLanguage))." : "Captions and search hear speech in this language."]
+        if !unavailable.isEmpty {
+            lines.append("\(unavailable.joined(separator: ", ")) can't be transcribed on this Mac.")
+        }
+        return lines.joined(separator: " ")
+    }
+
+    var body: some View {
+        SettingsRow("Speech language", detail: detail) {
+            Picker("", selection: $chosen) {
+                Text("Automatic").tag("")
+                Divider()
+                ForEach(languages, id: \.identifier) { l in Text(Self.name(l)).tag(l.identifier) }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+        }
+        .task {
+            let supported = await Transcripts.supportedLanguages()
+            languages = supported.sorted { Self.name($0).localizedCompare(Self.name($1)) == .orderedAscending }
+            // The Mac's other languages that can't be heard (Vietnamese, say), so it's clear before captions are tried.
+            let codes = Set(supported.compactMap { $0.language.languageCode?.identifier })
+            var seen = Set<String>()
+            unavailable = Locale.preferredLanguages.compactMap { id -> String? in
+                guard let code = Locale(identifier: id).language.languageCode?.identifier, !codes.contains(code), seen.insert(code).inserted else { return nil }
+                return Locale.current.localizedString(forLanguageCode: code)
+            }
+        }
+        .onChange(of: chosen) { _, _ in Transcripts.shared.languageChanged() }
     }
 }
 
@@ -384,21 +455,20 @@ private struct ShortcutSettings: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textFaint)
-                TextField("Search shortcuts", text: $search)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.text)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
-
             ScrollView {
+              VStack(alignment: .leading, spacing: 0) {
+                PageTitle("Shortcuts")
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textFaint)
+                    TextField("Search shortcuts", text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.text)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
+                .padding(.bottom, 16)
                 VStack(alignment: .leading, spacing: 18) {
                     ForEach(ShortcutAction.Group.allCases, id: \.self) { group in
                         let actions = ShortcutAction.allCases.filter { $0.group == group && matches($0) }
@@ -418,8 +488,9 @@ private struct ShortcutSettings: View {
                         }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 12)
+              }
+              .padding(.horizontal, 24)
+              .padding(.vertical, 16)
             }
 
             Divider().overlay(Theme.stroke)
@@ -536,11 +607,13 @@ private struct MagicSettings: View {
 
     /// Claude Code only when it's on this Mac.
     private var apps: [AgentApp] {
-        [.claude, .chatgpt, .claudeCode].filter { $0 != .claudeCode || connect.states[$0] != .missing }
+        [.chatgpt, .claude, .claudeCode].filter { $0 != .claudeCode || connect.states[$0] != .missing }
     }
 
     var body: some View {
         ScrollView {
+          VStack(alignment: .leading, spacing: 0) {
+            PageTitle("Magic")
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(text: "Magic")
@@ -633,8 +706,9 @@ private struct MagicSettings: View {
                     }
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 16)
+          }
+          .padding(.horizontal, 24)
+          .padding(.vertical, 16)
         }
         .onAppear { connect.refresh() }
         // Back from Claude or ChatGPT: see what changed.
@@ -979,6 +1053,8 @@ private struct UpdateSettings: View {
 
     var body: some View {
         ScrollView {
+          VStack(alignment: .leading, spacing: 0) {
+            PageTitle("Updates")
             VStack(alignment: .leading, spacing: 16) {
                 Card(title: "Software Update") {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1012,8 +1088,9 @@ private struct UpdateSettings: View {
                     }
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 16)
+          }
+          .padding(.horizontal, 24)
+          .padding(.vertical, 16)
         }
     }
 

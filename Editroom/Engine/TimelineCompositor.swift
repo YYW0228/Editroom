@@ -48,21 +48,39 @@ struct RenderLayer {
     let color: SourceColor
     let transform: ClipTransform?
     /// Chroma keying drawn on the clip: one colour of it is transparent, so what's under the clip shows.
-    let key: ChromaKey?
+    let key: ForkChromaKey?
     /// Live AI person cut-out keyed over the clip's pixels (see `PersonMaskFilter`): the room
     /// vanishes and only the presenter is drawn, over whatever layer sits below.
     let personMask: Bool
+    /// Added effects that are on (nil when there's none, or it's switched off).
+    let mask: ClipMask?
+    let greenScreen: ChromaKey?
+    let dropShadow: TextShadow?
+    /// Hue/Saturation and Levels, as one colour table (nil: neither, or both off).
+    let adjust: Data?
     /// A video layer's place in its file, for scrubbing from made-ahead frames (nil: not from them).
     let scrub: ScrubSource?
+    /// True when the fitted source fills the entire canvas with no transparent edges (enables opaque occlusion culling).
+    let fillsCanvas: Bool
 
     init(clip: Clip, source: Source, cube: Data? = nil, color: SourceColor = .standard, plan: TransitionPlan = TransitionPlan(),
-         scrub: ScrubSource? = nil) {
+         scrub: ScrubSource? = nil, fillsCanvas: Bool = false) {
         self.scrub = scrub
+        self.fillsCanvas = fillsCanvas
         self.cube = cube
         self.color = color
         transform = clip.transform.flatMap { $0.isIdentity ? nil : $0 }
         key = clip.chromaKey
         personMask = clip.personMask == true
+        // Titles and sound have no effects.
+        let effects = clip.kind == .video || clip.kind == .image || clip.kind == .solid
+        mask = effects ? clip.mask.flatMap { $0.on ? $0 : nil } : nil
+        greenScreen = effects ? clip.greenScreen.flatMap { $0.on ? $0 : nil } : nil
+        // The mask's own shadow (a Drop Shadow added before there was one is still drawn).
+        dropShadow = effects ? (mask?.dropShadow ?? clip.dropShadow.flatMap { $0.on ? $0 : nil }) : nil
+        let footage = clip.kind == .video || clip.kind == .image
+        adjust = footage ? ClipEffects.adjustTable(hueSaturation: clip.hueSaturation.flatMap { $0.on ? $0 : nil },
+                                                   levels: clip.levels.flatMap { $0.on ? $0 : nil }) : nil
         start = clip.start - plan.leadIn
         end = clip.end + plan.tailOut
         fadeStart = clip.start
@@ -93,6 +111,20 @@ struct RenderLayer {
         let p = r.progress(t)
         return p * p * (3 - 2 * p)
     }
+
+    /// True when this layer is 100% opaque and covers every pixel of `canvas` at time `t`,
+    /// allowing the compositor to skip decoding and rendering all layers underneath it.
+    func occludesCanvas(at t: Double, opacity: Double) -> Bool {
+        guard fillsCanvas, opacity >= 0.999, mask == nil, greenScreen == nil, dropShadow == nil, wipe(at: t) == nil else {
+            return false
+        }
+        if let tf = transform?.at(t - fadeStart) {
+            guard tf.scale >= 1 - 1e-4 else { return false }
+            let margin = (tf.scale - 1) / 2
+            guard abs(tf.x) <= margin + 1e-4, abs(tf.y) <= margin + 1e-4 else { return false }
+        }
+        return true
+    }
 }
 
 /// A single instruction spans the whole timeline; the compositor resolves what is visible per frame.
@@ -113,10 +145,13 @@ final class TimelineInstruction: NSObject, AVVideoCompositionInstructionProtocol
     let captions: [CaptionLayer]
     /// Video drawn bigger than its own pixels is enlarged with the upscaler (on export), not just stretched.
     let upscale: Bool
+    /// An HDR project: put together in HDR (HLG, Rec.2020), SDR at standard white within it.
+    let hdr: Bool
 
     init(timeRange: CMTimeRange, layers: [RenderLayer], trackIDs: [CMPersistentTrackID], canvas: CGSize, offset: CGPoint = .zero,
-         captions: [CaptionLayer] = [], upscale: Bool = false) {
+         captions: [CaptionLayer] = [], upscale: Bool = false, hdr: Bool = false) {
         self.upscale = upscale
+        self.hdr = hdr
         self.timeRange = timeRange
         self.canvas = canvas
         self.offset = offset
@@ -126,7 +161,24 @@ final class TimelineInstruction: NSObject, AVVideoCompositionInstructionProtocol
     }
 }
 
-final class TimelineCompositor: NSObject, AVVideoCompositing {
+class TimelineCompositor: NSObject, AVVideoCompositing {
+    /// HDR projects: colour-managed, in linear Rec.2020 at half float, so HDR and SDR (at standard white, as
+    /// BT.2408 places it) go together and come out as HLG. SDR projects use `context`, untouched.
+    static let hdrContext: CIContext = {
+        let options: [CIContextOption: Any] = [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!,
+            .workingFormat: CIFormat.RGBAh,
+            .cacheIntermediates: false,
+        ]
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }()
+    static let hlg = CGColorSpace(name: CGColorSpace.itur_2100_HLG)!
+    static let rec709 = CGColorSpace(name: CGColorSpace.itur_709)!
+    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+
     static let context: CIContext = {
         let options: [CIContextOption: Any] = [
             .workingColorSpace: NSNull(),
@@ -145,21 +197,26 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
 
     // Take frames in the decoder's own YUV formats (8- and 10-bit), so a 4K frame isn't converted to
     // RGB on the way in; Core Image converts on the GPU as part of compositing.
-    let sourcePixelBufferAttributes: [String: any Sendable]? = [
-        kCVPixelBufferPixelFormatTypeKey as String: [
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-            kCVPixelFormatType_32BGRA,
-        ],
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-        kCVPixelBufferIOSurfacePropertiesKey as String: [String: any Sendable](),
-    ]
+    var sourcePixelBufferAttributes: [String: any Sendable]? {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: [
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                kCVPixelFormatType_32BGRA,
+            ],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: any Sendable](),
+        ]
+    }
 
-    let requiredPixelBufferAttributesForRenderContext: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-    ]
+    var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: any Sendable](),
+        ]
+    }
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
@@ -189,19 +246,37 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
             }
             let image = Self.compose(instruction, request: request)
             let size = request.renderContext.size
-            Self.context.render(image, to: output, bounds: CGRect(origin: .zero, size: size), colorSpace: nil)
-            // Every layer is Rec.709 by now. Saying so stops the encoder or display from "converting"
-            // a frame again because it inherited an HDR source's tags.
-            CVBufferRemoveAllAttachments(output)
-            CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-            CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-            CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+            Self.render(image, to: output, size: size, hdr: instruction.hdr)
             request.finish(withComposedVideoFrame: output)
         }
     }
 
+    /// Draws a composed frame into `output` and tags it: Rec.709, or in an HDR project HLG in Rec.2020. Saying so
+    /// stops the encoder or display from "converting" a frame again because it inherited a source's tags.
+    static func render(_ image: CIImage, to output: CVPixelBuffer, size: CGSize, hdr: Bool) {
+        let bounds = CGRect(origin: .zero, size: size)
+        if hdr {
+            hdrContext.render(image, to: output, bounds: bounds, colorSpace: hlg)
+        } else {
+            context.render(image, to: output, bounds: bounds, colorSpace: nil)
+        }
+        tag(output, hdr: hdr)
+    }
+
+    static func tag(_ buffer: CVPixelBuffer, hdr: Bool) {
+        CVBufferRemoveAllAttachments(buffer)
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey,
+                              hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
+                              hdr ? kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey,
+                              hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    }
+
     private static func compose(_ instruction: TimelineInstruction, request: AVAsynchronousVideoCompositionRequest) -> CIImage {
         let t = request.compositionTime.seconds + 1e-4
+        // HDR: the frame's values as they are; what they mean (HLG or Rec.709) is said per layer below.
+        let raw: [CIImageOption: Any]? = instruction.hdr ? [.colorSpace: NSNull()] : nil
         return compose(instruction, at: t, output: request.renderContext.size) { _, layer in
             let buffer: CVPixelBuffer?
             switch layer.source {
@@ -210,7 +285,7 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
             case .decoded(let frames, _, let limit, let clock): buffer = frames.frame(at: clock.source(at: t - 1e-4), limit: limit)
             default: buffer = nil
             }
-            return buffer.map { CIImage(cvPixelBuffer: $0) }
+            return buffer.map { CIImage(cvPixelBuffer: $0, options: raw) }
         }
     }
 
@@ -220,11 +295,29 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
                         picture: (Int, RenderLayer) -> CIImage?) -> CIImage {
         let size = instruction.canvas
         let frame = CGRect(origin: .zero, size: size)
-        var out = CIImage(color: .black).cropped(to: frame)
 
+        // Collect active layers and cull everything beneath the topmost full-frame opaque layer so covered
+        // B-roll or lower tracks never waste decode/scale/grade GPU work.
+        var active: [(index: Int, layer: RenderLayer, opacity: Double)] = []
         for (index, layer) in instruction.layers.enumerated() where t >= layer.start && t < layer.end {
             let opacity = layer.opacity(at: t)
             if opacity <= 0.001 { continue }
+            active.append((index, layer, opacity))
+        }
+        var startAt = 0
+        for i in stride(from: active.count - 1, through: 0, by: -1) {
+            let item = active[i]
+            if item.layer.occludesCanvas(at: t, opacity: item.opacity) {
+                startAt = i
+                break
+            }
+        }
+
+        var out: CIImage?
+        for i in startAt..<active.count {
+            let index = active[i].index
+            let layer = active[i].layer
+            let opacity = active[i].opacity
             var image: CIImage
             switch layer.source {
             case .track(_, let orientation), .reversed(_, let orientation, _, _, _), .decoded(_, let orientation, _, _):
@@ -247,11 +340,18 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
                 }
                 // After scaling, so a 4K source is converted at the output's size.
                 image = layer.color.toRec709(image)
+                // HDR: HDR clips are HLG (PQ arrives as HLG); SDR and Log (Rec.709 by now) go in at standard white.
+                if instruction.hdr { image = image.matchedToWorkingSpace(from: layer.color.isHDR ? hlg : rec709) ?? image }
             case .image(let img):
                 image = img
             case .color(let color):
-                image = CIImage(color: color).cropped(to: frame)
+                // HDR: a solid's colour is SDR (sRGB), at standard white at most.
+                let c = instruction.hdr ? CIColor(red: color.red, green: color.green, blue: color.blue, alpha: color.alpha, colorSpace: sRGB) ?? color : color
+                image = CIImage(color: c).cropped(to: frame)
             }
+            // Green screen, then the mask, on the clip's own picture (before Transform, so the mask goes with it).
+            if let key = layer.greenScreen { image = ClipEffects.key(image, key) }
+            if let mask = layer.mask { image = ClipEffects.mask(image, mask, canvas: size) }
             // Key one colour out while the layer still carries its own pixels, before the frame's
             // own shaping: its alpha is then what the key made it.
             if let key = layer.key,
@@ -275,26 +375,84 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
                     .concatenating(CGAffineTransform(translationX: cx + tf.x * size.width, y: cy - tf.y * size.height))
                 image = image.transformed(by: m)
             }
-            if let cube = layer.cube {
-                image = image.applyingFilter("CIColorCube", parameters: [
-                    "inputCubeDimension": GradeCube.dimension,
-                    "inputCubeData": cube,
-                ])
+            // Grade and Hue/Saturation/Levels: in HDR, convert to HLG once around both cubes instead of twice.
+            if layer.cube != nil || layer.adjust != nil {
+                let clipBounds = image.extent
+                if instruction.hdr { image = image.matchedFromWorkingSpace(to: hlg) ?? image }
+                if let cube = layer.cube {
+                    image = image.applyingFilter("CIColorCube", parameters: [
+                        "inputCubeDimension": GradeCube.dimension,
+                        "inputCubeData": cube,
+                    ])
+                }
+                if let adjust = layer.adjust {
+                    image = image.applyingFilter("CIColorCube", parameters: [
+                        "inputCubeDimension": ClipEffects.adjustDimension,
+                        "inputCubeData": adjust,
+                    ])
+                }
+                if instruction.hdr { image = image.matchedToWorkingSpace(from: hlg) ?? image }
+                // Core Image's YUV fast path evaluates CIColorCube at (0,0,0) outside a letterboxed/PiP/wiped
+                // clip's extent and leaves non-zero RGB with alpha 0, which SourceOver then adds onto lower
+                // tracks; `cropped(to:)` is optimized away, whereas CISourceInCompositing enforces zero outside.
+                if !clipBounds.isInfinite, !clipBounds.contains(frame) {
+                    image = image.applyingFilter("CISourceInCompositing", parameters: [
+                        kCIInputBackgroundImageKey: CIImage(color: .white).cropped(to: clipBounds),
+                    ])
+                }
             }
+            // Its shadow last, under what's showing of it once it's been placed.
+            if let shadow = layer.dropShadow { image = ClipEffects.shadow(image, shadow, canvas: size) }
             if opacity < 0.999 {
                 image = image.applyingFilter("CIColorMatrix", parameters: [
                     "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity),
                 ])
             }
-            out = image.composited(over: out)
+            if let base = out {
+                out = image.composited(over: base)
+            } else if layer.occludesCanvas(at: t, opacity: opacity) {
+                out = image
+            } else {
+                out = image.composited(over: CIImage(color: .black).cropped(to: frame))
+            }
         }
+        var composed = out ?? CIImage(color: .black).cropped(to: frame)
         if instruction.offset != .zero || output != size {
-            out = out.transformed(by: CGAffineTransform(translationX: -instruction.offset.x, y: -instruction.offset.y))
+            composed = composed.transformed(by: CGAffineTransform(translationX: -instruction.offset.x, y: -instruction.offset.y))
         }
-        out = out.cropped(to: CGRect(origin: .zero, size: output))
+        composed = composed.cropped(to: CGRect(origin: .zero, size: output))
         for caption in instruction.captions where t >= caption.start && t < caption.end {
-            if let image = caption.image(output: output) { out = image.composited(over: out) }
+            if let image = caption.image(output: output) { composed = image.composited(over: composed) }
         }
-        return out.cropped(to: CGRect(origin: .zero, size: output))
+        return composed.cropped(to: CGRect(origin: .zero, size: output))
+    }
+}
+
+/// HDR projects' compositor: takes HDR frames as they are (10-bit HLG) and makes half-float HLG frames.
+final class HDRTimelineCompositor: TimelineCompositor {
+    var supportsHDRSourceFrames: Bool { true }
+    var supportsWideColorSourceFrames: Bool { true }
+
+    // 10-bit formats only for what may be HDR (no 8-bit RGB, which would clip it), plus 8-bit YUV for the blank
+    // base track. ProRes HDR arrives in 4:2:2.
+    override var sourcePixelBufferAttributes: [String: any Sendable]? {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: [
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            ],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: any Sendable](),
+        ]
+    }
+
+    override var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_64RGBAHalf,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: any Sendable](),
+        ]
     }
 }

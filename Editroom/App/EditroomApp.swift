@@ -89,11 +89,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// With Auto-save off, unsaved changes ask Save, Don't Save or Cancel before Editroom quits.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        MainActor.assumeIsolated { model?.confirmDiscard(quitting: true) ?? true } ? .terminateNow : .terminateCancel
+        MainActor.assumeIsolated { Workspace.shared.confirmQuit() } ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated { model?.autosaveNow() }
+        MainActor.assumeIsolated { Workspace.shared.autosaveAll() }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -105,11 +105,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func flush() {
-        guard let model, !pending.isEmpty else { return }
+        guard model != nil, !pending.isEmpty else { return }
         let urls = pending
         pending = []
-        model.handleOpen(urls)
+        Workspace.shared.openFromOutside(urls, atLaunch: openedAtLaunch && !flushedOnce)
+        flushedOnce = true
     }
+    private var flushedOnce = false
 }
 
 /// Takes macOS's extra menu items back out, found by what they do rather than their titles so it holds in
@@ -197,7 +199,9 @@ enum AboutPanel {
 @main
 struct EditroomApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = EditorModel()
+    @StateObject private var workspace = Workspace.shared
+    /// The project in the tab in front: the menus act on it.
+    private var model: EditorModel { workspace.active }
     @StateObject private var keys = ShortcutStore.shared
 
     init() {
@@ -230,7 +234,7 @@ struct EditroomApp: App {
 
     var body: some Scene {
         Window("Editroom", id: "main") {
-            ContentView(model: model)
+            WindowRoot(workspace: workspace)
                 .frame(minWidth: 1080, minHeight: 680)
         }
         .defaultSize(width: 1480, height: 940)
@@ -259,6 +263,8 @@ struct EditroomApp: App {
                 Button("Export…") { model.showExport = true }.keyboardShortcut(keys.menu(.export))
                 Divider()
                 Button("Publish…") { model.showPublish = true }
+                // Always on: with Settings in front it closes Settings.
+                Button("Close") { workspace.closeActive() }.keyboardShortcut(keys.menu(.closeTab))
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }.keyboardShortcut(keys.menu(.undo))
@@ -278,6 +284,12 @@ struct EditroomApp: App {
                 Button("Reverse") { model.reverseSelection() }.keyboardShortcut(keys.menu(.reverse))
                     .disabled(!model.canReverse)
                 Divider()
+                Button("Copy Properties") { model.copyProperties() }
+                    .keyboardShortcut(keys.menu(.copyProperties))
+                    .disabled(!model.canCopyProperties)
+                Button("Paste Properties") { model.pasteProperties() }
+                    .keyboardShortcut(keys.menu(.pasteProperties))
+                    .disabled(!model.canPasteProperties)
                 Button("Copy Grade") { model.copyGrade() }
                     .keyboardShortcut(keys.menu(.copyGrade))
                     .disabled(!model.canCopyGrade)
@@ -328,15 +340,27 @@ struct EditroomApp: App {
                 // The timeline toolbar's toggles, in the same order, ticked when on. Typing in a text
                 // field keeps these single keys (see KeyCommands); macOS puts Enter Full Screen after
                 // them, and MenuCleanup keeps a line above it.
-                Toggle("Filmstrips", isOn: $model.thumbnails)
-                Toggle("Snapping", isOn: $model.snapping).keyboardShortcut(keys.menu(.snapping))
-                Toggle("Sticky Edges", isOn: $model.sticky).keyboardShortcut(keys.menu(.sticky))
-                Toggle("Skimming", isOn: $model.skimming).keyboardShortcut(keys.menu(.skimming))
-                Toggle("Audio Scrubbing", isOn: $model.audioScrub).keyboardShortcut(keys.menu(.audioScrubbing))
+                Toggle("Filmstrips", isOn: bind(\.thumbnails))
+                Toggle("Snapping", isOn: bind(\.snapping)).keyboardShortcut(keys.menu(.snapping))
+                Toggle("Sticky Edges", isOn: bind(\.sticky)).keyboardShortcut(keys.menu(.sticky))
+                Toggle("Skimming", isOn: bind(\.skimming)).keyboardShortcut(keys.menu(.skimming))
+                Toggle("Audio Scrubbing", isOn: bind(\.audioScrub)).keyboardShortcut(keys.menu(.audioScrubbing))
+            }
+            CommandGroup(before: .windowArrangement) {
+                Button("Show Previous Tab") { workspace.selectPrevious() }.keyboardShortcut(keys.menu(.previousTab))
+                    .disabled(workspace.tabs.count < 2)
+                Button("Show Next Tab") { workspace.selectNext() }.keyboardShortcut(keys.menu(.nextTab))
+                    .disabled(workspace.tabs.count < 2)
+                Divider()
             }
         }
         Settings {
             SettingsView(model: model)
         }
+    }
+
+    private func bind(_ key: ReferenceWritableKeyPath<EditorModel, Bool>) -> Binding<Bool> {
+        let model = model
+        return Binding(get: { model[keyPath: key] }, set: { model[keyPath: key] = $0 })
     }
 }

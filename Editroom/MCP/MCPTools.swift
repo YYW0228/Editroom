@@ -39,6 +39,16 @@ enum MCPTools {
             "annotations": ["readOnlyHint": readOnly, "destructiveHint": false, "openWorldHint": false],
         ]
     }
+    /// What an export with a loudness target came out at, measured from the file.
+    static func loudnessJSON(_ r: LoudnessMeter.Result, target: Double?) -> [String: Any] {
+        var d: [String: Any] = ["loudness_lufs": NSDecimalNumber(string: String(format: "%.1f", r.lufs)),
+                                "true_peak_dbtp": NSDecimalNumber(string: String(format: "%.1f", r.truePeakDB))]
+        if let target, abs(r.lufs - target) > 1 {
+            d["note"] = String(format: "The target was %.0f LUFS; the sound is too quiet or too short to reach it.", target)
+        }
+        return d
+    }
+
     static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
     static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
 
@@ -51,7 +61,7 @@ enum MCPTools {
                  ["url": str("https link to the audio file itself."), "name": str("What to call it, like the track and artist."),
                   "source_page": str("The page you found it on."), "licence": str("What the licence says, for example \"Pixabay Content License: free to use, no attribution required\".")],
                  required: ["url", "source_page", "licence"]),
-            tool("analyze_media", "Analyze media", "For a video or photo: its best moments, scored for focus, exposure, colour, faces and steadiness. For music: tempo, beats and where bars start. Done on this Mac; cached.",
+            tool("analyze_media", "Analyze media", "For a video or photo: its best moments, scored for focus, exposure, color, faces and steadiness. For music: tempo, beats and where bars start. Done on this Mac; cached.",
                  ["asset_id": str("A library item's id."), "moment_length": num("Length of moments to look for, in seconds (default 2).")], required: ["asset_id"], readOnly: true),
             tool("get_transcript", "Get transcript", "What's said in a video or sound file, heard on this Mac: its sentences and pauses with their times in the file (and each word's time if you ask). Use it for anything with people talking: to cut pauses, retakes and filler, keep sentences whole, find a moment by what's said, or put pictures over the talking. Made in the background after import; cached.",
                  ["asset_id": str("A library item's id."), "words": ["type": "boolean", "description": "Also every word with its start and end (default false)."]], required: ["asset_id"], readOnly: true),
@@ -94,10 +104,14 @@ enum MCPTools {
                                      "required": ["at", "text"]]]]),
             tool("split_clip", "Split clip", "Cuts a clip (and its linked clip) in two with the blade. Returns the new right-hand pieces.", ["clip_id": str("A clip's id."), "at": num("Timeline time inside the clip.")], required: ["clip_id", "at"]),
             tool("delete_clips", "Delete clips", "Deletes clips and anything linked to them.", ["clip_ids": ["type": "array", "items": ["type": "string"]], "ripple": ["type": "boolean", "description": "Close the gap left behind (default false)."]], required: ["clip_ids"]),
-            tool("set_grade", "Set grade", "Colour for video, photo and title clips. Leave out what shouldn't change.",
+            tool("set_grade", "Color", "The Color effect (look, exposure, contrast, saturation, temperature, wheels) for video and photo clips; titles and solids have their own color. Leave out what shouldn't change.",
                  ["clip_ids": ["type": "array", "items": ["type": "string"]], "look": str("A look from list_looks, a .cube file path, or \"none\"."),
                   "look_intensity": num("0...1."), "exposure": num("Stops, -2...2."), "contrast": num("-50...50."), "saturation": num("-100...100."),
-                  "temperature": num("-50...50, negative is cooler."), "tint": num("-50...50, positive is toward magenta.")], required: ["clip_ids"]),
+                  "temperature": num("-50...50, negative is cooler."), "tint": num("-50...50, positive is toward magenta."),
+                  "shadows_level": num("Brightness of the darks, -100...100: lift (positive) or crush them, the rest barely moves."),
+                  "midtones_level": num("Brightness of the middle tones, -100...100, like gamma."),
+                  "highlights_level": num("Brightness of the brights, -100...100: pull them down (negative) or push them up."),
+                  "enabled": ["type": "boolean", "description": "false switches the grade off without losing it (not shown or exported); true switches it back on."]], required: ["clip_ids"]),
             tool("set_chroma_key", "Chroma key", "Removes one colour from a video clip — a green or blue screen — so the clip under it on a lower track shows through where that colour was. Leave out what shouldn't change.",
                  ["clip_ids": ["type": "array", "items": ["type": "string"]],
                   "color": str("The screen colour: \"green\", \"blue\", or hex like #1AE05A. Default green."),
@@ -114,7 +128,8 @@ enum MCPTools {
             tool("set_audio", "Set level and fades", "A clip's sound level, and its fades: a sound clip's fade its sound, a video, photo, title or solid's fade its picture (in from black, out to black).", ["clip_id": str("A clip's id."), "gain_db": num("Sound level in dB, -60...12."), "fade_in": num("Seconds."), "fade_out": num("Seconds.")], required: ["clip_id"]),
             tool("set_transition", "Set transition", "A transition into a clip from the clip that ends where it starts on the same track.", ["clip_id": str("The later clip's id."), "kind": ["type": "string", "enum": ["dissolve", "dipToBlack", "wipe", "none"]], "duration": num("Seconds (default 0.5).")], required: ["clip_id", "kind"]),
             tool("add_track", "Add track", "Adds an empty track on top of the others of its kind.", ["kind": ["type": "string", "enum": ["video", "audio"]]], required: ["kind"]),
-            tool("set_sequence", "Set sequence", "The frame size and frame rate of the cut.", ["width": ["type": "integer"], "height": ["type": "integer"], "fps": num("23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 100, 119.88 or 120.")]),
+            tool("set_sequence", "Set sequence", "The frame size, frame rate and dynamic range of the cut.", ["width": ["type": "integer"], "height": ["type": "integer"], "fps": num("23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 100, 119.88 or 120."),
+                 "hdr": ["type": "boolean", "description": "true: HDR (HLG): HDR footage keeps its highlights in the viewer and the export (10-bit HEVC); false: SDR (Rec.709)."]]),
             tool("playback", "Playback", "Play, pause or move the playhead.", ["action": ["type": "string", "enum": ["play", "pause", "seek"]], "time": num("For seek.")], required: ["action"]),
             tool("history", "Undo or redo", "Undoes or redoes the last change (each tool call is one change).", ["action": ["type": "string", "enum": ["undo", "redo"]]], required: ["action"]),
             tool("auto_edit", "Auto edit", "Builds a whole cut from the library on its own: best moments, cut to the beat of a song if there is one, titled. Replaces what's on the timeline (one undo brings it back)."),
@@ -225,6 +240,10 @@ enum MCPTools {
                 return json(["asset_id": asset.id.uuidString, "status": "unavailable", "note": "Hearing speech needs macOS 26 on this Mac."])
             }
             guard let t = await Transcripts.shared.ready(url) else {
+                if Transcripts.shared.state(for: url) == .unsupported, let language = Transcripts.shared.unsupportedLanguage {
+                    return json(["asset_id": asset.id.uuidString, "status": "unsupported_language",
+                                 "note": "\(language) speech can't be transcribed on this Mac (Apple's on-device speech recognition doesn't have it). The person can choose the speech language in Editroom's Settings › General."])
+                }
                 return json(["asset_id": asset.id.uuidString, "status": "failed", "note": "Couldn't hear what's said in \(asset.name)."])
             }
             return json(transcriptJSON(t, asset: asset, words: args["words"] as? Bool ?? false))
@@ -452,7 +471,10 @@ enum MCPTools {
             var edits: [MagicEdit] = []
             for s in raw {
                 guard let id = UUID(uuidString: s), let c = p.clip(id) else { throw MCPToolError("No clip with id \(s).") }
-                guard c.kind != .audio else { throw MCPToolError("\(p.name(of: c)) is sound; it has no colour.") }
+                guard c.kind != .audio else { throw MCPToolError("\(p.name(of: c)) is sound; it has no color.") }
+                guard c.kind == .video || c.kind == .image else {
+                    throw MCPToolError("\(p.name(of: c)) is a \(c.kind == .text ? "title: its color, outline and shadow are set with set_title_style" : "solid: its color is set with set_solid_color"), not graded.")
+                }
                 if let look = args["look"] as? String {
                     if look.lowercased() == "none" {
                         edits.append(.change(id, "No look") { proj in
@@ -460,7 +482,13 @@ enum MCPTools {
                         })
                     } else {
                         let path = (look as NSString).expandingTildeInPath
-                        guard BuiltInLook.named(look) != nil || (path.hasSuffix(".cube") && GradeBaker.cubeFile(path) != nil) else {
+                        if BuiltInLook.named(look) == nil, path.lowercased().hasSuffix(".cube") {
+                            guard FileManager.default.fileExists(atPath: path) else { throw MCPToolError("No file at \(path).") }
+                            guard GradeBaker.cubeFile(path) != nil else {
+                                throw MCPToolError("\((path as NSString).lastPathComponent) isn't a 3D .cube LUT Editroom can read (it needs a LUT_3D_SIZE line and that many³ rows of three numbers).")
+                            }
+                        }
+                        guard BuiltInLook.named(look) != nil || (path.lowercased().hasSuffix(".cube") && GradeBaker.cubeFile(path) != nil) else {
                             throw MCPToolError("No look called \(look). list_looks has the built-in ones.")
                         }
                         edits.append(.look(id, name: BuiltInLook.named(look) != nil ? look : path))
@@ -471,14 +499,20 @@ enum MCPTools {
                     if let v = args[field] as? Double { edits.append(.grade(id, key, to: v.clamped(to: key.range))) }
                 }
                 let intensity = args["look_intensity"] as? Double, temp = args["temperature"] as? Double, tint = args["tint"] as? Double
-                if intensity != nil || temp != nil || tint != nil {
-                    edits.append(.change(id, "Colour") { proj in
+                let lows = args["shadows_level"] as? Double, mids = args["midtones_level"] as? Double, highs = args["highlights_level"] as? Double
+                let enabled = args["enabled"] as? Bool
+                if intensity != nil || temp != nil || tint != nil || lows != nil || mids != nil || highs != nil || enabled != nil {
+                    edits.append(.change(id, "Color") { proj in
                         guard let i = proj.index(of: id) else { return }
                         var g = proj.clips[i].grade ?? ColorGrade()
                         if let intensity { g.lookIntensity = intensity.clamped(to: 0...1) }
                         if let temp { g.temperature = temp.clamped(to: -50...50) }
                         if let tint { g.tint = tint.clamped(to: -50...50) }
-                        proj.clips[i].grade = g
+                        if let lows { g.shadowsLevel = lows.clamped(to: -100...100) }
+                        if let mids { g.midtonesLevel = mids.clamped(to: -100...100) }
+                        if let highs { g.highlightsLevel = highs.clamped(to: -100...100) }
+                        if let enabled { g.off = !enabled }
+                        proj.clips[i].grade = g.isNeutral ? nil : g
                     })
                 }
             }
@@ -489,7 +523,7 @@ enum MCPTools {
         case "set_chroma_key":
             let raw = args["clip_ids"] as? [String] ?? (args["clip_id"] as? String).map { [$0] } ?? []
             guard !raw.isEmpty else { throw MCPToolError("clip_ids is needed.") }
-            if let name = args["color"] as? String, ChromaKey.color(named: name) == nil {
+            if let name = args["color"] as? String, ForkChromaKey.color(named: name) == nil {
                 throw MCPToolError("color is \"green\", \"blue\" or a hex colour like #1AE05A.")
             }
             let off = args["off"] as? Bool ?? false
@@ -506,8 +540,8 @@ enum MCPTools {
                 edits.append(.change(id, "Chroma key") { proj in
                     guard let i = proj.index(of: id) else { return }
                     var k = proj.clips[i].chromaKey
-                        ?? ChromaKey(color: ChromaKey.color(named: args["color"] as? String ?? "green") ?? RGBA(r: 0, g: 1, b: 0, a: 1))
-                    if let name = args["color"] as? String, let col = ChromaKey.color(named: name) { k.color = col }
+                        ?? ForkChromaKey(color: ForkChromaKey.color(named: args["color"] as? String ?? "green") ?? RGBA(r: 0, g: 1, b: 0, a: 1))
+                    if let name = args["color"] as? String, let col = ForkChromaKey.color(named: name) { k.color = col }
                     if let v = double(args["tolerance"]) { k.tolerance = v.clamped(to: 0...1) }
                     if let v = double(args["softness"]) { k.softness = v.clamped(to: 0...1) }
                     if let v = double(args["spill"]) { k.spill = v.clamped(to: 0...1) }
@@ -589,18 +623,21 @@ enum MCPTools {
                 size = (w, h)
             }
             let fps = (args["fps"] as? Double).map(EditorModel.standardFPS)
+            let hdr = args["hdr"] as? Bool
             if let draft {
                 draft.apply([.change(nil, "Sequence") { proj in
                     if let size { proj.width = size.0; proj.height = size.1 }
                     if let fps { proj.fps = fps }
+                    if let hdr { proj.hdr = hdr ? true : nil }
                     proj.settingsLocked = true
                 }])
             } else {
                 if let size { model.setSequence(width: size.0, height: size.1) }
                 if let fps { model.setFPS(fps) }
+                if let hdr { model.setHDR(hdr) }
             }
             let q = now()
-            return json(["width": q.width, "height": q.height, "fps": q.fps])
+            return json(["width": q.width, "height": q.height, "fps": q.fps, "hdr": q.isHDR])
 
         case "playback":
             if let draft {
@@ -844,17 +881,51 @@ enum MCPTools {
             // An animated zoom: seconds into the clip that it moves in and out.
             if let z = tf.zoom {
                 var zd: [String: Any] = ["mode": z.mode == .zoomIn ? "in" : z.mode == .zoomOut ? "out" : "in_out", "smooth": z.smooth]
+                if let from = z.from { zd["from"] = round3(from) }
                 if z.mode != .zoomOut { zd["in"] = [round3(z.p1), round3(z.p2)] }
                 if z.mode != .zoomIn { zd["out"] = [round3(z.p3), round3(z.p4)] }
                 t["zoom"] = zd
             }
+            if let xm = tf.xMove {
+                var xd: [String: Any] = ["mode": xm.mode == .zoomIn ? "in" : xm.mode == .zoomOut ? "out" : "in_out", "from": round3(xm.from), "smooth": xm.smooth]
+                if xm.mode != .zoomOut { xd["in"] = [round3(xm.p1), round3(xm.p2)] }
+                if xm.mode != .zoomIn { xd["out"] = [round3(xm.p3), round3(xm.p4)] }
+                t["x_move"] = xd
+            }
+            if let ym = tf.yMove {
+                var yd: [String: Any] = ["mode": ym.mode == .zoomIn ? "in" : ym.mode == .zoomOut ? "out" : "in_out", "from": round3(ym.from), "smooth": ym.smooth]
+                if ym.mode != .zoomOut { yd["in"] = [round3(ym.p1), round3(ym.p2)] }
+                if ym.mode != .zoomIn { yd["out"] = [round3(ym.p3), round3(ym.p4)] }
+                t["y_move"] = yd
+            }
             d["transform"] = t
+        }
+        // Added effects (an "on": false one is kept but not drawn).
+        if let m = c.mask {
+            d["mask"] = ["on": m.on, "x": round3(m.x), "y": round3(m.y), "width": round3(m.width), "height": round3(m.height),
+                         "feather": round3(m.feather), "corners": round3(m.corners),
+                         "shadow": round3(m.shadow ?? 0)] as [String: Any]
+        }
+        if let hs = c.hueSaturation {
+            var ranges: [String: Any] = [:]
+            for (r, v) in hs.shifts where !v.isZero { ranges[r.rawValue] = ["hue": v.hue, "saturation": v.saturation, "lightness": v.lightness] }
+            d["hue_saturation"] = ["on": hs.on, "ranges": ranges] as [String: Any]
+        }
+        if let lv = c.levels { d["levels"] = ["on": lv.on, "black": lv.black, "white": lv.white, "midtones": (lv.midPoint * 10).rounded() / 10] as [String: Any] }
+        if let e = c.voiceIsolation { d["voice_isolation"] = ["on": e.on, "amount": e.amount] as [String: Any] }
+        if let k = c.greenScreen {
+            d["green_screen"] = ["on": k.on, "screen": k.blue ? "blue" : "green", "threshold": round3(k.threshold), "feather": round3(k.feather)] as [String: Any]
+        }
+        if let s = c.dropShadow {
+            d["drop_shadow"] = ["on": s.on, "color": hex(s.color), "opacity": round3(s.opacity), "blur": round3(s.blur), "distance": round3(s.distance)] as [String: Any]
         }
         if let g = c.grade {
             var gd: [String: Any] = [:]
             if let look = g.look { gd["look"] = g.lookLabel; if look != g.lookLabel { gd["look_file"] = look } }
             if g.lookIntensity != 1 { gd["look_intensity"] = g.lookIntensity }
-            for (k, v) in [("exposure", g.exposure), ("contrast", g.contrast), ("saturation", g.saturation), ("temperature", g.temperature), ("tint", g.tint)] where v != 0 {
+            if g.off { gd["enabled"] = false }
+            for (k, v) in [("exposure", g.exposure), ("contrast", g.contrast), ("saturation", g.saturation), ("temperature", g.temperature), ("tint", g.tint),
+                           ("shadows_level", g.shadowsLevel), ("midtones_level", g.midtonesLevel), ("highlights_level", g.highlightsLevel)] where v != 0 {
                 gd[k] = round3(v)
             }
             d["grade"] = gd
@@ -887,7 +958,7 @@ enum MCPTools {
         }.map { clipJSON($0, p) }
         return [
             "name": title,
-            "sequence": ["width": p.width, "height": p.height, "fps": p.fps, "duration": round3(p.duration)],
+            "sequence": ["width": p.width, "height": p.height, "fps": p.fps, "hdr": p.isHDR, "duration": round3(p.duration)],
             "playhead": round3(playhead),
             "tracks": tracks,
             "clips": clips,
@@ -923,7 +994,7 @@ extension MCPTools {
                   "height": ["type": "integer", "description": "Output height in pixels (for vertical, square and portrait: the short side), e.g. 720, 1080, 2160. Default: the sequence's."],
                   "codec": ["type": "string", "enum": ["h264", "hevc"]], "quality": ["type": "string", "enum": ["high", "web"]],
                   "include_audio": ["type": "boolean", "description": "Default true."],
-                  "loudness": num("Target loudness in LUFS: -14 for YouTube and social, -16 for podcasts, -23 for broadcast. Leave out to keep the levels."),
+                  "loudness": num("Target loudness in LUFS: -14 for YouTube and social, -16 for podcasts, -23 for broadcast. Peaks are limited to −1 dBTP, as Premiere does; the result says the loudness reached. Leave out to keep the levels."),
                   "range_only": ["type": "boolean", "description": "Just the in/out range (see set_in_out)."],
                   "reframe_x": num("For a crop: which part to keep, 0 (left) to 1 (right). Default 0.5."),
                   "reframe_y": num("For a crop: 0 (top) to 1 (bottom). Default 0.5."),
@@ -957,22 +1028,52 @@ extension MCPTools {
             tool("delete_markers", "Delete markers", "Removes markers.", ["marker_ids": ["type": "array", "items": ["type": "string"]], "all": ["type": "boolean", "description": "Remove every marker."]]),
             tool("set_in_out", "Set in and out", "The in/out range: what Loop plays and what export can be limited to (range_only).",
                  ["in": num("Timeline seconds."), "out": num("Timeline seconds."), "clear": ["type": "boolean", "description": "Remove the range."]]),
+            tool("set_effects", "Hue/saturation, levels, mask, green screen and voice isolation",
+                 "Effects on a video, photo or solid, and Voice Isolation on sound. voice_isolation (a sound clip, or a video's linked sound): as Final Cut's, keeps the voice and takes out everything else (noise, room, music); amount (0...100, default 100: all of it out); it's made in the background the first time. hue_saturation (video and photos): Photoshop's Hue/Saturation, for all colors (range master) or one range of them. levels (video and photos): black and white points, 0...255. mask: a rectangle on the clip's picture (before set_transform moves and scales it, so it goes with it), corners 100 for fully round (a circle when square), a shadow under it; a rounded mask with a shadow plus a smaller scale makes a picture-in-picture. green_screen: takes the green (or blue) screen out of the picture, showing what's on the tracks below. Give an object to add or change one (leave out what shouldn't change); {\"remove\": true} takes it off.",
+                 ["clip_id": str("A video, photo or solid clip's id."),
+                  "hue_saturation": ["type": "object", "description": "remove (true takes it off), on (boolean), range (master, reds, yellows, greens, cyans, blues or magentas; default master), hue (degrees, -180...180), saturation (-100...100), lightness (-100...100). Each range keeps its own values."],
+                  "levels": ["type": "object", "description": "remove (true takes it off), on (boolean), black (0...254: this and darker becomes black), white (1...255: this and brighter becomes white), midtones (on the same 0...255 scale, between black and white: halfway leaves the midtones, nearer black brightens them, nearer white darkens them; it keeps them in proportion if black or white move after). Give black and white first when changing them too."],
+                  "mask": ["type": "object", "description": "remove (true takes it off), on (boolean), x and y (its centre, 0...1 from the top left of the frame), width and height (0...1 of the frame), corners (0...100, 100 fully round), feather (soft edge, points for a 1080-pixel-tall frame, 0...200), shadow (0...100, a soft shadow under it; 0 none)."],
+                  "green_screen": ["type": "object", "description": "remove (true takes it off), on (boolean), screen (green or blue), threshold (0...100, how much goes; default 40), feather (0...100, how soft the edge; default 10)."],
+                  "voice_isolation": ["type": "object", "description": "remove (true takes it off), on (boolean), amount (0...100: how much of everything but the voice is taken out; default 100)."]],
+                 required: ["clip_id"]),
             tool("set_transform", "Position, scale and zoom", "Moves and scales a video, photo or solid in the frame, for reframing (keeping a subject in a vertical crop, a picture-in-picture). With zoom, it animates over the clip between the full frame and this scale and framing: pushing in on a moment, or following the action in a screen recording. A title's place is set with set_title_style.",
                  ["clip_id": str("A clip's id."), "scale": num("1 fits the frame; 2 is twice as big (0.05...10). With zoom, how far in it goes (default 2)."),
                   "x": num("Offset of its centre across, as a fraction of the frame's width (0 is centred, 0.5 is the right edge)."),
                   "y": num("Offset down, as a fraction of the frame's height (0 is centred, positive is lower)."),
                   "focus_x": num("Instead of x: the point to frame, across the picture (0 left edge, 0.5 centre, 1 right edge). Scaled up, the picture is placed so that point is centred, as near as its edges allow."),
                   "focus_y": num("Instead of y: the point to frame, down the picture (0 top, 0.5 centre, 1 bottom)."),
-                  "zoom": ["type": "string", "enum": ["in", "in_out", "out", "off"], "description": "Animate: in (full frame to this framing), in_out (in, hold, back out at the end), out (from this framing back to the full frame), or off (stay at this framing)."],
+                  "zoom": ["type": "string", "enum": ["in", "in_out", "out", "off"], "description": "Animate: in (zoom_from/full frame to this framing), in_out (in, hold, back out at the end), out (from this framing back to zoom_from/full frame), or off (stay at this framing)."],
+                  "zoom_from": num("Starting scale when animating zoom (default 1.0, full frame)."),
                   "zoom_seconds": num("How long each move takes (default a quarter of the clip, 0.5 to 2 seconds)."),
                   "zoom_start": num("Seconds into the clip when the move starts: for in and in_out, when it starts moving in (default 0); for out, when it starts moving out (default so it ends with the clip)."),
                   "zoom_smooth": ["type": "boolean", "description": "Eased in and out (the default), or false for an even pace."],
-                  "reset": ["type": "boolean", "description": "Back to fitted and centred, with no zoom."]],
+                  "x_move": ["type": "string", "enum": ["in", "in_out", "out", "off"], "description": "Animate X (pan): in (x_from to x), in_out (move and back), out (x back to x_from), or off."],
+                  "x_from": num("Starting X offset when animating X (same units as x; default 0). Passing x_from without x_move enables a full-clip linear/eased pan."),
+                  "from_focus_x": num("Instead of x_from: starting focus point across the picture (0 left, 0.5 centre, 1 right)."),
+                  "x_seconds": num("Duration of the X move in seconds (defaults to the full clip when x_from is given, or a quarter of the clip)."),
+                  "x_start": num("Seconds into the clip when the X move starts."),
+                  "x_smooth": ["type": "boolean", "description": "Eased X move (default true), or false for constant-speed linear pan."],
+                  "y_move": ["type": "string", "enum": ["in", "in_out", "out", "off"], "description": "Animate Y (tilt): in (y_from to y), in_out (move and back), out (y back to y_from), or off."],
+                  "y_from": num("Starting Y offset when animating Y (same units as y; default 0). Passing y_from without y_move enables a full-clip pan/tilt."),
+                  "from_focus_y": num("Instead of y_from: starting focus point down the picture (0 top, 0.5 centre, 1 bottom)."),
+                  "y_seconds": num("Duration of the Y move in seconds."),
+                  "y_start": num("Seconds into the clip when the Y move starts."),
+                  "y_smooth": ["type": "boolean", "description": "Eased Y move (default true), or false for constant-speed linear motion."],
+                  "reset": ["type": "boolean", "description": "Back to fitted and centred, with no zoom or position animation."]],
                  required: ["clip_id"]),
             tool("set_title_style", "Title style", "A title's words and look. Leave out what shouldn't change.",
                  ["clip_id": str("A title clip's id."), "text": str("The words."), "font": str("A font family installed on this Mac, or \"System\"."),
                   "size": num("Points, for a 1080-pixel-tall frame (12...600; default 110)."), "bold": ["type": "boolean"],
-                  "color": str("Hex, like #FFFFFF."), "x": num("Its centre across, 0 (left) to 1 (right)."), "y": num("Its centre down, 0 (top) to 1 (bottom).")],
+                  "color": str("Hex, like #FFFFFF."), "x": num("Its centre across, 0 (left) to 1 (right)."), "y": num("Its centre down, 0 (top) to 1 (bottom)."),
+                  "outline": ["type": "boolean", "description": "An outline round the letters, on or off."],
+                  "outline_color": str("Hex, like #000000 (turns the outline on)."),
+                  "outline_width": num("Points, for a 1080-pixel-tall frame (1...40; default 6; turns the outline on)."),
+                  "shadow": ["type": "boolean", "description": "A soft drop shadow, on or off (helps light text over bright footage)."],
+                  "shadow_color": str("Hex (default #000000; turns the shadow on)."),
+                  "shadow_opacity": num("0...1 (default 0.6; turns the shadow on)."),
+                  "shadow_blur": num("Softness in points, for a 1080-pixel-tall frame (0...60; default 14; turns the shadow on)."),
+                  "shadow_distance": num("How far down, in points for a 1080-pixel-tall frame (0...60; default 5; turns the shadow on).")],
                  required: ["clip_id"]),
             tool("freeze_frame", "Freeze frame", "Holds one frame of a video clip: the clip is cut there, the held frame goes in, and what follows on its tracks moves along to make room.",
                  ["clip_id": str("A video clip's id."), "at": num("Timeline time inside the clip (default: its middle)."), "seconds": num("How long to hold (default 2).")],
@@ -985,9 +1086,9 @@ extension MCPTools {
                  ["track": str("V1, V2… or A1, A2…"), "hidden": ["type": "boolean", "description": "Video tracks."], "muted": ["type": "boolean", "description": "Audio tracks."],
                   "solo": ["type": "boolean", "description": "Audio tracks."], "locked": ["type": "boolean"], "gain_db": num("Audio tracks, -60...12.")],
                  required: ["track"]),
-            tool("add_solid", "Add solid", "Adds a solid colour (a background, a flash, a colour card).",
+            tool("add_solid", "Add solid", "Adds a solid color (a background, a flash, a color card).",
                  ["color": str("Hex, like #000000 (default black)."), "start": num("Default 0."), "duration": num("Default 3."), "track": str("A video track (default: one that's free there).")]),
-            tool("set_solid_color", "Solid colour", "Changes a solid's colour.", ["clip_id": str("A solid's id."), "color": str("Hex, like #1A1A1A.")], required: ["clip_id", "color"]),
+            tool("set_solid_color", "Solid color", "Changes a solid's color.", ["clip_id": str("A solid's id."), "color": str("Hex, like #1A1A1A.")], required: ["clip_id", "color"]),
         ]
     }
 
@@ -998,7 +1099,7 @@ extension MCPTools {
     private static func colorArg(_ v: Any?) throws -> RGBA? {
         guard let s = (v as? String)?.trimmingCharacters(in: .whitespaces) else { return nil }
         let h = s.hasPrefix("#") ? String(s.dropFirst()) : s
-        guard h.count == 6, let n = UInt32(h, radix: 16) else { throw MCPToolError("Colours are hex, like #FF4A1C.") }
+        guard h.count == 6, let n = UInt32(h, radix: 16) else { throw MCPToolError("Colors are hex, like #FF4A1C.") }
         return RGBA(r: Double(n >> 16 & 255) / 255, g: Double(n >> 8 & 255) / 255, b: Double(n & 255) / 255, a: 1)
     }
 
@@ -1070,7 +1171,10 @@ extension MCPTools {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     guard let item = model.exports.items.first(where: { $0.url == url }) else { break }
                     switch item.status {
-                    case .done: out["status"] = "done"; return json(out)
+                    case .done:
+                        out["status"] = "done"
+                        if let r = item.reached { out.merge(Self.loudnessJSON(r, target: item.settings.loudness)) { $1 } }
+                        return json(out)
                     case .failed(let why): throw MCPToolError("The export failed: \(why)")
                     case .cancelled: out["status"] = "cancelled"; return json(out)
                     default: continue
@@ -1162,6 +1266,7 @@ extension MCPTools {
                 case .cancelled: "cancelled"
                 }
                 var d: [String: Any] = ["file": item.url.path, "status": status]
+                if let r = item.reached { d.merge(Self.loudnessJSON(r, target: item.settings.loudness)) { $1 } }
                 if item.status == .running { d["progress"] = NSDecimalNumber(string: String(format: "%.2f", model.exports.progress)) }
                 return d
             }
@@ -1279,13 +1384,96 @@ extension MCPTools {
             let r = now().playRange
             return json(["in": r.map { round3($0.start) } ?? NSNull(), "out": r.map { round3($0.end) } ?? NSNull()])
 
+        case "set_effects":
+            let c = try clipArg(args, p)
+            func removes(_ v: Any?) -> Bool { v as? Bool == false || (v as? [String: Any])?["remove"] as? Bool == true }
+            // Voice Isolation goes on the sound: this clip if it's sound, else the sound linked to it.
+            var enhanceEdits: [MagicEdit] = []
+            if args["voice_isolation"] != nil {
+                let sounds = c.kind == .audio ? [c] : p.clips.filter { $0.kind == .audio && $0.linkID != nil && $0.linkID == c.linkID }
+                guard !sounds.isEmpty else { throw MCPToolError("\(p.name(of: c)) has no sound to enhance.") }
+                for snd in sounds {
+                    var e: VoiceIsolation? = snd.voiceIsolation
+                    if removes(args["voice_isolation"]) { e = nil } else if let o = args["voice_isolation"] as? [String: Any] {
+                        var v = e ?? VoiceIsolation()
+                        v.on = o["on"] as? Bool ?? true
+                        if let x = double(o["amount"]) { v.amount = x.clamped(to: 0...100) }
+                        e = v
+                    }
+                    let value = e
+                    enhanceEdits.append(.change(snd.id, "Voice Isolation") { q in if let i = q.index(of: snd.id) { q.clips[i].voiceIsolation = value } })
+                }
+            }
+            if c.kind == .audio {
+                guard !enhanceEdits.isEmpty else { throw MCPToolError("Sound takes voice_isolation; the other effects are for pictures.") }
+                try await perform(enhanceEdits, model, who, draft)
+                return json(clipsJSON([c.id], now()))
+            }
+            guard c.isTransformable else { throw MCPToolError(c.kind == .text ? "Titles have their own outline and shadow: set_title_style." : "Sound has no picture.") }
+            var mask = c.mask, key = c.greenScreen, shadow = c.dropShadow
+            if removes(args["mask"]) { mask = nil } else if let o = args["mask"] as? [String: Any] {
+                var m = mask ?? ClipMask()
+                m.on = o["on"] as? Bool ?? true
+                if let v = double(o["x"]) { m.x = v.clamped(to: -1...2) }
+                if let v = double(o["y"]) { m.y = v.clamped(to: -1...2) }
+                if let v = double(o["width"]) { m.width = v.clamped(to: 0.02...2) }
+                if let v = double(o["height"]) { m.height = v.clamped(to: 0.02...2) }
+                if let v = double(o["feather"]) { m.feather = v.clamped(to: 0...200) }
+                if let v = double(o["corners"]) { m.corners = v.clamped(to: 0...100) }
+                if let v = double(o["shadow"]) { m.shadow = v.clamped(to: 0...100) }
+                mask = m
+            }
+            if removes(args["green_screen"]) { key = nil } else if let o = args["green_screen"] as? [String: Any] {
+                guard c.kind != .solid else { throw MCPToolError("A solid has no screen to take out.") }
+                var k = key ?? ChromaKey()
+                k.on = o["on"] as? Bool ?? true
+                if let s = o["screen"] as? String { k.blue = s == "blue" }
+                if let v = double(o["threshold"]) { k.threshold = v.clamped(to: 0...100) }
+                if let v = double(o["feather"]) { k.feather = v.clamped(to: 0...100) }
+                key = k
+            }
+            var hueSat = c.hueSaturation, levels = c.levels
+            let footage = c.kind == .video || c.kind == .image
+            if removes(args["hue_saturation"]) { hueSat = nil } else if let o = args["hue_saturation"] as? [String: Any] {
+                guard footage else { throw MCPToolError("Hue/Saturation is for video and photos.") }
+                var v = hueSat ?? HueSaturation()
+                v.on = o["on"] as? Bool ?? true
+                let range = (o["range"] as? String).flatMap { HueSaturation.Range(rawValue: $0.lowercased()) } ?? .master
+                var sh = v.shift(range)
+                if let x = double(o["hue"]) { sh.hue = x.clamped(to: -180...180) }
+                if let x = double(o["saturation"]) { sh.saturation = x.clamped(to: -100...100) }
+                if let x = double(o["lightness"]) { sh.lightness = x.clamped(to: -100...100) }
+                v.shifts[range] = sh.isZero ? nil : sh
+                hueSat = v
+            }
+            if removes(args["levels"]) { levels = nil } else if let o = args["levels"] as? [String: Any] {
+                guard footage else { throw MCPToolError("Levels is for video and photos.") }
+                var v = levels ?? LevelsAdjust()
+                v.on = o["on"] as? Bool ?? true
+                if let x = double(o["black"]) { v.black = x.clamped(to: 0...254) }
+                if let x = double(o["white"]) { v.white = x.clamped(to: 1...255) }
+                if let x = double(o["midtones"]) { v.midtones = v.midtones(at: x) }
+                if v.white <= v.black { v.white = min(255, v.black + 1) }
+                levels = v
+            }
+            let (m, k, s, hs, lv) = (mask, key, shadow, hueSat, levels)
+            try await perform([.change(c.id, "Effects") { q in
+                guard let i = q.index(of: c.id) else { return }
+                q.clips[i].mask = m
+                q.clips[i].greenScreen = k
+                q.clips[i].dropShadow = s
+                q.clips[i].hueSaturation = hs
+                q.clips[i].levels = lv
+            }] + enhanceEdits, model, who, draft)
+            return json(clipsJSON([c.id], now()))
+
         case "set_transform":
             let c = try clipArg(args, p)
             guard c.isTransformable else { throw MCPToolError(c.kind == .text ? "Titles are placed with set_title_style." : "Sound has no picture to move.") }
             var tf = args["reset"] as? Bool == true ? ClipTransform() : (c.transform ?? ClipTransform())
             if let s = double(args["scale"]) { tf.scale = s.clamped(to: ClipTransform.scaleRange) }
-            if let x = double(args["x"]) { tf.x = x.clamped(to: -2...2) }
-            if let y = double(args["y"]) { tf.y = y.clamped(to: -2...2) }
+            if let x = double(args["x"]) { tf.x = x.clamped(to: -5...5) }
+            if let y = double(args["y"]) { tf.y = y.clamped(to: -5...5) }
             // Zoom: from the full frame to this framing over the clip (as the Scale field's zoom button).
             if let z = args["zoom"] as? String {
                 switch z {
@@ -1308,18 +1496,85 @@ extension MCPTools {
                         move.p1 = start ?? 0; move.p2 = move.p1 + m; move.p3 = max(move.p2, length - m); move.p4 = length
                     }
                     if let smooth = args["zoom_smooth"] as? Bool { move.smooth = smooth }
+                    if let from = double(args["zoom_from"]) {
+                        let clamped = from.clamped(to: ClipTransform.scaleRange)
+                        move.from = abs(clamped - 1) < 1e-4 ? nil : clamped
+                    }
                     move.fit(length: length)
                     tf.zoom = move
                 default:
                     throw MCPToolError("zoom is in, in_out, out or off.")
                 }
-            } else if let smooth = args["zoom_smooth"] as? Bool {
-                tf.zoom?.smooth = smooth
+            } else {
+                if let smooth = args["zoom_smooth"] as? Bool { tf.zoom?.smooth = smooth }
+                if let from = double(args["zoom_from"]) {
+                    let clamped = from.clamped(to: ClipTransform.scaleRange)
+                    tf.zoom?.from = abs(clamped - 1) < 1e-4 ? nil : clamped
+                }
             }
             // A point to frame: the picture is moved so that point is centred (kept within its edges when it fills).
-            if let fx = double(args["focus_x"]) { tf.x = (-(fx.clamped(to: 0...1) - 0.5) * tf.scale).clamped(to: -2...2) }
-            if let fy = double(args["focus_y"]) { tf.y = (-(fy.clamped(to: 0...1) - 0.5) * tf.scale).clamped(to: -2...2) }
-            if tf.fills { (tf.x, tf.y) = tf.zoomedOffset }
+            if let fx = double(args["focus_x"]) { tf.x = (-(fx.clamped(to: 0...1) - 0.5) * tf.scale).clamped(to: -5...5) }
+            if let fy = double(args["focus_y"]) { tf.y = (-(fy.clamped(to: 0...1) - 0.5) * tf.scale).clamped(to: -5...5) }
+
+            // Animated X and Y position moves (pan / tilt / dolly).
+            func parseAxisMove(prefix: String, focusKey: String, existing: AxisMove?) throws -> AxisMove? {
+                let explicitMode = args["\(prefix)_move"] as? String
+                let fromRaw = double(args["\(prefix)_from"])
+                let fromFocus = double(args[focusKey]).map { (-(($0.clamped(to: 0...1)) - 0.5) * tf.scale).clamped(to: -5...5) }
+                let fromVal = (fromFocus ?? fromRaw)?.clamped(to: -5...5)
+                let smoothArg = args["\(prefix)_smooth"] as? Bool
+                let secArg = double(args["\(prefix)_seconds"])
+                let startArg = double(args["\(prefix)_start"])
+                let modeStr = explicitMode ?? (fromVal != nil && existing == nil ? "in" : nil)
+                if let mStr = modeStr {
+                    switch mStr {
+                    case "off":
+                        return nil
+                    case "in", "in_out", "out":
+                        let mode: ZoomMove.Mode = mStr == "in" ? .zoomIn : mStr == "out" ? .zoomOut : .inOut
+                        let length = c.duration
+                        let from = fromVal ?? existing?.from ?? 0
+                        var move = AxisMove.starter(mode, from: from, length: length)
+                        // Full-clip pan by default when starting from explicit `from` in `in` mode without `*_seconds`.
+                        let defaultSpan = (explicitMode == nil && mode == .zoomIn) ? length : (move.p2 - move.p1 > 0 ? move.p2 - move.p1 : move.p4 - move.p3)
+                        let span = secArg.map { min(max($0, 0.05), mode == .inOut ? length / 2 : length) } ?? defaultSpan
+                        switch mode {
+                        case .zoomIn:
+                            move.p1 = startArg ?? 0; move.p2 = move.p1 + span; move.p3 = length; move.p4 = length
+                        case .zoomOut:
+                            move.p1 = 0; move.p2 = 0; move.p3 = startArg ?? (length - span); move.p4 = move.p3 + span
+                        case .inOut:
+                            move.p1 = startArg ?? 0; move.p2 = move.p1 + span; move.p3 = max(move.p2, length - span); move.p4 = length
+                        }
+                        move.smooth = smoothArg ?? existing?.smooth ?? true
+                        move.fit(length: length)
+                        return move
+                    default:
+                        throw MCPToolError("\(prefix)_move is in, in_out, out or off.")
+                    }
+                }
+                guard var cur = existing else { return nil }
+                if let fromVal { cur.from = fromVal }
+                if let smoothArg { cur.smooth = smoothArg }
+                if secArg != nil || startArg != nil {
+                    let length = c.duration
+                    let span = secArg.map { min(max($0, 0.05), cur.mode == .inOut ? length / 2 : length) }
+                        ?? (cur.mode == .zoomOut ? cur.p4 - cur.p3 : cur.p2 - cur.p1)
+                    switch cur.mode {
+                    case .zoomIn:
+                        cur.p1 = startArg ?? cur.p1; cur.p2 = cur.p1 + span; cur.p3 = length; cur.p4 = length
+                    case .zoomOut:
+                        cur.p1 = 0; cur.p2 = 0; cur.p3 = startArg ?? (length - span); cur.p4 = cur.p3 + span
+                    case .inOut:
+                        cur.p1 = startArg ?? cur.p1; cur.p2 = cur.p1 + span; cur.p3 = max(cur.p2, length - span); cur.p4 = length
+                    }
+                    cur.fit(length: length)
+                }
+                return cur
+            }
+            tf.xMove = try parseAxisMove(prefix: "x", focusKey: "from_focus_x", existing: tf.xMove)
+            tf.yMove = try parseAxisMove(prefix: "y", focusKey: "from_focus_y", existing: tf.yMove)
+            tf.clampOffsets()
             let set = tf
             try await perform([.change(c.id, "Transform") { q in if let i = q.index(of: c.id) { q.clips[i].transform = set.isIdentity ? nil : set } }], model, who, draft)
             return json(clipsJSON([c.id], now()))
@@ -1343,8 +1598,16 @@ extension MCPTools {
             let size = double(args["size"]).map { $0.clamped(to: 12...600) }
             let bold = args["bold"] as? Bool
             let x = double(args["x"]).map { $0.clamped(to: 0...1) }, y = double(args["y"]).map { $0.clamped(to: 0...1) }
-            guard font != nil || color != nil || words != nil || size != nil || bold != nil || x != nil || y != nil else {
-                throw MCPToolError("Give at least one of text, font, size, bold, color, x, y.")
+            let outlineOn = args["outline"] as? Bool, outlineColor = try colorArg(args["outline_color"])
+            let outlineWidth = double(args["outline_width"]).map { $0.clamped(to: 1...40) }
+            let shadowOn = args["shadow"] as? Bool, shadowColor = try colorArg(args["shadow_color"])
+            let shadowOpacity = double(args["shadow_opacity"]).map { $0.clamped(to: 0...1) }
+            let shadowBlur = double(args["shadow_blur"]).map { $0.clamped(to: 0...60) }
+            let shadowDistance = double(args["shadow_distance"]).map { $0.clamped(to: 0...60) }
+            let outlineSet = outlineOn != nil || outlineColor != nil || outlineWidth != nil
+            let shadowSet = shadowOn != nil || shadowColor != nil || shadowOpacity != nil || shadowBlur != nil || shadowDistance != nil
+            guard font != nil || color != nil || words != nil || size != nil || bold != nil || x != nil || y != nil || outlineSet || shadowSet else {
+                throw MCPToolError("Give at least one of text, font, size, bold, color, x, y, outline…, shadow….")
             }
             var edits: [MagicEdit] = []
             if let words { edits.append(.type(c.id, words)) }
@@ -1356,6 +1619,22 @@ extension MCPTools {
                 if let bold { q.clips[i].text.bold = bold }
                 if let x { q.clips[i].text.x = x }
                 if let y { q.clips[i].text.y = y }
+                if outlineSet {
+                    var o = q.clips[i].text.outline ?? TextOutline()
+                    o.on = outlineOn ?? true
+                    if let outlineColor { o.color = outlineColor }
+                    if let outlineWidth { o.width = outlineWidth }
+                    q.clips[i].text.outline = o
+                }
+                if shadowSet {
+                    var s = q.clips[i].text.shadow ?? TextShadow()
+                    s.on = shadowOn ?? true
+                    if let shadowColor { s.color = shadowColor }
+                    if let shadowOpacity { s.opacity = shadowOpacity }
+                    if let shadowBlur { s.blur = shadowBlur }
+                    if let shadowDistance { s.distance = shadowDistance }
+                    q.clips[i].text.shadow = s
+                }
             })
             try await perform(edits, model, who, draft)
             return json(clipsJSON([c.id], now()))
@@ -1478,7 +1757,7 @@ extension MCPTools {
             let c = try clipArg(args, p)
             guard c.kind == .solid else { throw MCPToolError("That clip isn't a solid.") }
             guard let color = try colorArg(args["color"]) else { throw MCPToolError("color is needed, like #000000.") }
-            try await perform([.change(c.id, "Colour") { q in if let i = q.index(of: c.id) { q.clips[i].color = color } }], model, who, draft)
+            try await perform([.change(c.id, "Color") { q in if let i = q.index(of: c.id) { q.clips[i].color = color } }], model, who, draft)
             return json(clipsJSON([c.id], now()))
 
         default:

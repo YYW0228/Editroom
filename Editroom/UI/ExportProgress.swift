@@ -109,11 +109,15 @@ private struct ExportList: View {
 
     private func detail(_ item: ExportQueue.Item) -> String {
         let s = item.settings
-        let kind = s.format == .wav ? "WAV" : "\(s.codec.rawValue) · \(Int(s.renderSize(for: item.project).height))p"
+        let kind: String = switch s.format {
+        case .wav: "WAV"
+        case .fcpxml: "FCPXML"
+        case .mp4: "\(s.codec.rawValue) · \(Int(s.renderSize(for: item.project).height))p"
+        }
         switch item.status {
         case .running: return kind + " · \(Int(queue.progress * 100))%"
         case .waiting: return kind + " · waiting"
-        case .done: return kind + " · done"
+        case .done: return kind + " · " + (item.loudnessNote ?? "done")
         case .failed(let m): return m
         case .cancelled: return kind + " · cancelled"
         }

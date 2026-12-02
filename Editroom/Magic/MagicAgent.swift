@@ -73,6 +73,8 @@ final class MagicAgent: ObservableObject {
     private var draft: MCPDraft?
     private weak var model: EditorModel?
     private var started = Date()
+    /// The request being worked on, so it can be asked again after signing back in.
+    private var lastRun: (request: String, kind: Kind, pointers: MagicPointers)?
     /// From the AI's output: its last words, and whether it said it failed.
     private var lastMessage = ""
     private var failure: String?
@@ -302,7 +304,8 @@ final class MagicAgent: ObservableObject {
     static func pointing(_ ptr: MagicPointers, request: String, project p: Project) -> String? {
         let labels = MagicMention.clipLabels(p)
         let marks = MagicMention.markerLabels(p)
-        let mentions = MagicMention.find(in: request, media: p.assets, clips: labels, markers: marks)
+        let folders = MagicMention.folderLabels(p)
+        let mentions = MagicMention.find(in: request, media: p.assets, clips: labels, markers: marks, folders: folders)
         guard !p.clips.isEmpty || !mentions.isEmpty else { return nil }
         func t(_ s: Double) -> String { String(format: "%.2fs", s) }
         func track(_ c: Clip) -> String {
@@ -336,6 +339,37 @@ final class MagicAgent: ObservableObject {
             case .marker(let id):
                 if let l = marks.first(where: { $0.id == id }) {
                     meant.append("@\(l.name) (or @marker:\(l.name)) means the marker \"\(l.name)\" at \(t(l.time)) on the timeline.")
+                }
+            case .folder(let path, let only):
+                if let f = folders.first(where: { $0.path == path }), only || MagicMention.onlyDirect(request), !f.direct.isEmpty {
+                    // They asked for just what's directly in it: said outright, so "all" can't be read as the sub-folders too.
+                    let files = f.direct.compactMap { id in p.assets.first { $0.id == id } }
+                    let skipped = f.files.count - files.count
+                    meant.append("@folder:\(f.name)\(only ? ":only" : "") means ONLY the \(files.count) library file\(files.count == 1 ? "" : "s") directly in the Media folder \"\(f.label)\": "
+                        + files.prefix(60).map { "\($0.name) (asset_id \($0.id.uuidString))" }.joined(separator: ", ")
+                        + (files.count > 60 ? ", and \(files.count - 60) more (list_media gives each file's folder)" : "")
+                        + ". \(only ? "That leaves out" : "They asked to leave out") the folders inside it, so don't use any of the \(skipped) file\(skipped == 1 ? "" : "s") in its sub-folders. "
+                        + "\"All\" in their request means all of these files: every one goes in the edit, even if only briefly.")
+                } else if let f = folders.first(where: { $0.path == path }) {
+                    // Its files by where they are: directly in it, then each folder inside it, so "only this folder"
+                    // or "skip the B-roll folder" can be done.
+                    let tree = MediaTree(p)
+                    let files = f.files.compactMap { id in p.assets.first { $0.id == id } }
+                    var groups: [(String, [MediaAsset])] = []
+                    for a in files {
+                        let at = tree.folder(of: a) ?? f.path
+                        let name = at == f.path ? "Directly in \"\(f.label)\"" : "In \"\(tree.label(at))\""
+                        if let i = groups.firstIndex(where: { $0.0 == name }) { groups[i].1.append(a) } else { groups.append((name, [a])) }
+                    }
+                    var left = 60
+                    let listed = groups.map { name, list in
+                        let shown = list.prefix(max(0, left))
+                        left -= shown.count
+                        let more = list.count > shown.count ? (shown.isEmpty ? "" : ", ") + "and \(list.count - shown.count) more" : ""
+                        return name + ": " + shown.map { "\($0.name) (asset_id \($0.id.uuidString))" }.joined(separator: ", ") + more + "."
+                    }.joined(separator: " ")
+                    let note = files.count > 60 ? " (list_media gives each file's folder)" : ""
+                    meant.append("@folder:\(f.name) means the \(files.count) library file\(files.count == 1 ? "" : "s") in the Media folder \"\(f.label)\" and the folders inside it\(note). \(listed) Use all of them unless they ask otherwise: for example only the files directly in the folder (not the folders inside it), or leaving a folder out. If they ask for all of them, every one of those files goes in the edit, even if only briefly.")
                 }
             }
         }
@@ -377,6 +411,10 @@ final class MagicAgent: ObservableObject {
     // MARK: Running
 
     func start(request: String, with kind: Kind, model: EditorModel) {
+        start(request: request, with: kind, model: model, pointers: nil)
+    }
+
+    private func start(request: String, with kind: Kind, model: EditorModel, pointers given: MagicPointers?) {
         guard !running, !MagicShow.isRunning else { return }
         // Disconnected in AI Agents means Magic doesn't use it either.
         AgentConnect.shared.refresh()
@@ -392,7 +430,8 @@ final class MagicAgent: ObservableObject {
         guard cli != nil || kind == .endpoint else { return }
         self.model = model
         // What they're pointing at, before Magic locks the window and clears the selection.
-        let pointers = MagicPointers.now(model)
+        let pointers = given ?? MagicPointers.now(model)
+        lastRun = (request, kind, pointers)
         // Nothing plays while the AI works out the edit.
         model.pause()
         stopped = false
@@ -537,6 +576,9 @@ final class MagicAgent: ObservableObject {
             p.arguments = [
                 "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
                 "--mcp-config", config, "--strict-mcp-config",
+                // Its own mode, whatever the person's Claude Code settings start in ("plan" never edits, issue #20):
+                // the tools allowed below run, and anything else is turned down without asking.
+                "--permission-mode", "dontAsk",
                 // Editroom's tools, and web search and reading pages (to find music). None of Claude
                 // Code's others: no files, no shell.
                 "--tools", "WebSearch,WebFetch",
@@ -690,6 +732,10 @@ final class MagicAgent: ObservableObject {
         log(String(format: "MAGIC AI finished code %d in %.0fs, %d tool calls, %d edits; said: %@", code, seconds,
                    draft?.calls ?? 0, edits.count, lastMessage))
         if edits.isEmpty { MagicThinking.current?.end() }
+        if edits.isEmpty, failure != nil || code != 0, Self.signInExpired(failure ?? "") || Self.signInExpired(stderr) {
+            log("MAGIC AI failure: signed out \(failure ?? "") \(stderr.suffix(400))")
+            return signInAgain(kind)
+        }
         if let failure, edits.isEmpty {
             log("MAGIC AI failure: \(failure) \(stderr.suffix(400))")
             return alert("\(kind.name) couldn't make the edit", String(failure.prefix(600)))
@@ -702,6 +748,44 @@ final class MagicAgent: ObservableObject {
         // Played now, even from another app: it doesn't wait to be watched (the Dock icon bounces to say so).
         if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
         reveal(kind, edits, said)
+    }
+
+    /// The program's sign-in has run out or been turned down (issue #25): "401", "OAuth access token has expired",
+    /// "Please run /login", "Not logged in"…
+    static func signInExpired(_ text: String) -> Bool {
+        let t = text.lowercased()
+        return t.contains("401") || t.contains("oauth") || t.contains("authenticat") || t.contains("/login")
+            || t.contains("not logged in") || t.contains("unauthorized") || t.contains("token has expired") || t.contains("refresh token")
+    }
+
+    /// Signs in again, in the browser, with the same program Magic runs, and asks again.
+    private func signInAgain(_ kind: Kind) {
+        let ask = EditroomAlert()
+        ask.messageText = "Sign in to \(kind.name) again"
+        ask.informativeText = kind == .claude
+            ? "Claude Code's sign-in on this Mac has expired. Sign in again in your browser, and Magic will try your request again."
+            : "Codex's sign-in on this Mac has expired. Sign in again in your browser, and Magic will try your request again."
+        ask.addButton(withTitle: "Sign In")
+        ask.addButton(withTitle: "Cancel")
+        guard ask.runModal() == .alertFirstButtonReturn,
+              let cli = kind == .claude ? AgentConnect.shared.claudeCLI : AgentConnect.shared.codexCLI else { return }
+        let retry = lastRun
+        running = true
+        stopped = false
+        status = "Signing in to \(kind.name)"
+        Task {
+            let out = await run(cli, kind == .claude ? ["auth", "login", "--claudeai"] : ["login"])
+            running = false
+            status = nil
+            guard !stopped else { return }
+            guard await signedIn(kind, cli) else {
+                return alert("\(kind.name) isn't signed in", out.isEmpty ? "Signing in didn't finish." : String(out.prefix(600)))
+            }
+            log("MAGIC AI signed in again; asking again")
+            if let retry, retry.kind == kind, let model {
+                start(request: retry.request, with: kind, model: model, pointers: retry.pointers)
+            }
+        }
     }
 
     /// Plays the AI's edits onto the timeline with the swarm, then shows what it said.

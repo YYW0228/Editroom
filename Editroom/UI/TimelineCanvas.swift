@@ -40,16 +40,34 @@ final class PlayheadView: NSView {
     }
 }
 
+/// The skim line lives in its own layer-backed view so moving the mouse over the timeline never redraws clips or waveforms.
+final class SkimLineView: NSView {
+    static let width: CGFloat = 8
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let mid = bounds.midX
+        ctx.setFillColor(Theme.NS.ink(0.55).cgColor)
+        ctx.fill(CGRect(x: mid - 0.5, y: TimelineLayout.ruler, width: 1, height: bounds.height - TimelineLayout.ruler))
+        ctx.fill(CGRect(x: mid - 3, y: TimelineLayout.ruler - 6, width: 6, height: 6))
+    }
+}
+
 final class TimelineCanvas: NSView {
     private let model: EditorModel
     private var view: TimelineViewState { model.view }
     private var bag = Set<AnyCancellable>()
+    private let skimView = SkimLineView()
     private let playheadView = PlayheadView()
+    nonisolated(unsafe) private var scrollMonitor: Any?
     private var layout = TimelineLayout(project: Project(), rowHeight: 62)
 
     // MARK: Interaction state
 
-    private enum Zone { case body, left, right, fadeIn, fadeOut, gain }
+    private enum Zone { case body, left, right, fadeIn, fadeOut, gain, transitionEdge }
 
     private struct Hit {
         let clip: Clip
@@ -79,6 +97,11 @@ final class TimelineCanvas: NSView {
         case marker(id: UUID, startX: CGFloat, moved: Bool)
         /// One end of the in/out range.
         case rangeEdge(isIn: Bool)
+        /// The outer edge of a transition's mark: its length, measured from the cut (a dip sits across it).
+        /// `base` is the edit before the drag: each step starts from it, so room made for a longer length gives the
+        /// footage back as the length comes down again.
+        /// `outward` is +1 for an edge after the cut, -1 for one before it: past the cut the length stays at its least.
+        case transitionEdge(into: UUID, cut: Double, outward: Double, dip: Bool, base: Project)
     }
 
     private var drag = Drag.none
@@ -113,6 +136,10 @@ final class TimelineCanvas: NSView {
     private var lastDragPoint = CGPoint.zero
     private var autoscrollTimer: Timer?
     private var autoscrollVelocity: CGFloat = 0
+    /// Last scrub-cache frame pushed while trimming, so sub-frame mouse moves don't re-decode the same still.
+    private var lastTrimPreview: (asset: UUID, index: Int)?
+    /// Clips currently blocking a sticky trim from moving further (value: true = right edge hit, false = left edge hit).
+    private var trimBlockers: [UUID: Bool] = [:]
 
     // MARK: Setup
 
@@ -138,6 +165,10 @@ final class TimelineCanvas: NSView {
         clipsToBounds = true
         layer?.masksToBounds = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        skimView.wantsLayer = true
+        skimView.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        skimView.isHidden = true
+        addSubview(skimView)
         playheadView.wantsLayer = true
         playheadView.layerContentsRedrawPolicy = .onSetNeedsDisplay
         addSubview(playheadView)
@@ -145,7 +176,10 @@ final class TimelineCanvas: NSView {
 
         model.objectWillChange.sink { [weak self] _ in self?.needsDisplay = true }.store(in: &bag)
         model.$editingMarker.receive(on: DispatchQueue.main).sink { [weak self] id in self?.showMarkerPanel(id) }.store(in: &bag)
-        model.view.objectWillChange.sink { [weak self] _ in self?.needsDisplay = true }.store(in: &bag)
+        model.view.objectWillChange.sink { [weak self] _ in
+            self?.needsDisplay = true
+            self?.updateSkimLine()
+        }.store(in: &bag)
         // Magic starting with the pointer on a clip: its highlight and cursor go.
         MagicState.shared.$stage.receive(on: DispatchQueue.main).sink { [weak self] stage in
             if stage != nil { self?.clearHover() }
@@ -154,7 +188,7 @@ final class TimelineCanvas: NSView {
         model.tickHandlers.append { [weak self] in self?.tick() }
 
         // The track headers sit beside this view; scrolling over them should scroll the timeline too.
-        NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, let window = self.window, event.window === window else { return event }
                 let frame = self.convert(self.bounds, to: nil)
@@ -165,6 +199,10 @@ final class TimelineCanvas: NSView {
                 return nil
             }
         }
+    }
+
+    deinit {
+        if let m = scrollMonitor { NSEvent.removeMonitor(m) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -183,13 +221,20 @@ final class TimelineCanvas: NSView {
                 state.needsInitialCentering = false
                 self.model.fitRows()
             }
+            if state.needsInitialFit, newSize.width > 80 {
+                state.needsInitialFit = false
+                if self.model.project.duration > 0 { self.model.zoomToFit() }
+            }
             self.model.clampView()
         }
+        skimView.frame.size = CGSize(width: SkimLineView.width, height: newSize.height)
+        skimView.needsDisplay = true
         playheadView.frame.size = CGSize(width: PlayheadView.width, height: newSize.height)
         playheadView.needsDisplay = true
         // In place now, not on the next screen refresh: a timeline made afresh (a theme change rebuilds
         // the window) otherwise showed its playhead at the far left for a frame.
         tick()
+        updateSkimLine()
     }
 
     override func viewDidMoveToWindow() {
@@ -282,6 +327,26 @@ final class TimelineCanvas: NSView {
             playheadView.setFrameOrigin(origin)
             CATransaction.commit()
         }
+        updateSkimLine()
+    }
+
+    private func updateSkimLine() {
+        guard let t = model.skimTime else {
+            if !skimView.isHidden { skimView.isHidden = true }
+            return
+        }
+        let sx = x(t)
+        let hidden = sx < -SkimLineView.width || sx > bounds.width + SkimLineView.width
+        if skimView.isHidden != hidden { skimView.isHidden = hidden }
+        if !hidden {
+            let origin = CGPoint(x: ((sx - SkimLineView.width / 2) * 2).rounded() / 2, y: 0)
+            if skimView.frame.origin != origin {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                skimView.setFrameOrigin(origin)
+                CATransaction.commit()
+            }
+        }
     }
 
     // MARK: Snapping
@@ -320,9 +385,46 @@ final class TimelineCanvas: NSView {
         return (db * 10).rounded() / 10
     }
 
+    /// A transition's mark on the picture and on the sound it crossfades: the clip it goes into, the mark, and the cut.
+    private func transitionMarks() -> [(into: Clip, rect: CGRect, cut: Double, dip: Bool)] {
+        let project = model.project
+        guard project.clips.contains(where: { $0.transitionIn != nil }) else { return [] }
+        let locked = Set(project.videoTracks.filter(\.locked).map(\.id) + project.audioTracks.filter(\.locked).map(\.id))
+        var out: [(into: Clip, rect: CGRect, cut: Double, dip: Bool)] = []
+        for b in project.clips where b.transitionIn != nil && b.kind != .audio && !locked.contains(b.trackID) {
+            guard let a = project.previous(touching: b), let span = project.transitionSpan(from: a, into: b) else { continue }
+            var bands = [rect(for: b)].compactMap { $0 }
+            if b.linkID != nil {
+                for s in project.clips where s.kind == .audio && s.linkID == b.linkID && project.audioCrossfade(s).fadeIn != nil {
+                    if let band = rect(for: s) { bands.append(band) }
+                }
+            }
+            for band in bands {
+                let r = CGRect(x: x(span.start), y: band.minY + 3, width: max(4, x(span.end) - x(span.start)), height: band.height - 6)
+                out.append((b, r, b.start, b.transitionIn?.kind == .dipToBlack))
+            }
+        }
+        return out
+    }
+
+    /// Near a transition mark's edge away from the cut (the edge on the cut trims the clips).
+    private func transitionEdgeHit(at p: CGPoint) -> Hit? {
+        let cutX = { (c: Double) in self.x(c) }
+        for m in transitionMarks() where p.y >= m.rect.minY && p.y <= m.rect.maxY {
+            let cx = cutX(m.cut)
+            for ex in [m.rect.minX, m.rect.maxX] where abs(ex - cx) > 6 && abs(p.x - ex) <= 4 {
+                return Hit(clip: m.into, zone: .transitionEdge, rect: m.rect)
+            }
+        }
+        return nil
+    }
+
     private func hit(at p: CGPoint) -> Hit? {
         guard p.y >= TimelineLayout.ruler else { return nil }
-        for c in model.project.clips where !model.project.isLocked(c.trackID) {
+        if let h = transitionEdgeHit(at: p) { return h }
+        let project = model.project
+        let locked = Set(project.videoTracks.filter(\.locked).map(\.id) + project.audioTracks.filter(\.locked).map(\.id))
+        for c in project.clips where !locked.contains(c.trackID) {
             guard let r = rect(for: c), r.contains(p) else { continue }
             // Fade dots only for fades set (in the inspector): an unset fade has no dot to catch the
             // mouse, so a clip's edges always trim.
@@ -363,14 +465,14 @@ final class TimelineCanvas: NSView {
         updateHover(at: p)
         if model.skimming, !model.isPlaying {
             model.skim(to: time(atX: p.x))
-            needsDisplay = true
+            updateSkimLine()
         }
     }
 
     override func mouseExited(with event: NSEvent) {
         if model.skimTime != nil {
             model.skim(to: nil)
-            needsDisplay = true
+            updateSkimLine()
         }
         if hover != nil || cutHover != nil {
             hover = nil
@@ -384,7 +486,7 @@ final class TimelineCanvas: NSView {
     }
 
     private func clearHover() {
-        if model.skimTime != nil { model.skim(to: nil) }
+        if model.skimTime != nil { model.skim(to: nil); updateSkimLine() }
         if hover != nil || cutHover != nil {
             hover = nil
             cutHover = nil
@@ -418,7 +520,7 @@ final class TimelineCanvas: NSView {
         } else if let h = hit(at: p) {
             newHover = (h.clip.id, h.zone)
             switch h.zone {
-            case .left, .right: newCursor = .resizeLeftRight
+            case .left, .right, .transitionEdge: newCursor = .resizeLeftRight
             case .fadeIn, .fadeOut: newCursor = .pointingHand
             case .gain: newCursor = .resizeUpDown
             case .body: newCursor = .arrow
@@ -511,6 +613,10 @@ final class TimelineCanvas: NSView {
 
         let group = model.project.unlocked(model.project.linked([h.clip.id]))
         switch h.zone {
+        case .transitionEdge:
+            if !model.selection.contains(h.clip.id) { model.selection = group }
+            model.commitLive()
+            drag = .transitionEdge(into: h.clip.id, cut: h.clip.start, outward: p.x < x(h.clip.start) ? -1 : 1, dip: h.clip.transitionIn?.kind == .dipToBlack, base: model.project)
         case .body:
             if extend {
                 if model.selection.contains(h.clip.id) { model.selection.subtract(group) } else { model.selection.formUnion(group) }
@@ -600,6 +706,18 @@ final class TimelineCanvas: NSView {
             model.updateMarkerLive(id) { $0.time = snapped }
             scrubReadout = snapped
             needsDisplay = true
+        case .transitionEdge(let id, let cut, let outward, let dip, let base):
+            let fps = model.project.fps
+            let reach = max(0, (time(atX: p.x) - cut) * outward) * (dip ? 2 : 1)
+            let length = min(5, max(0.1, (reach * fps).rounded() / fps))
+            model.live(autoCommit: false) { proj in
+                proj = base
+                if let i = proj.index(of: id) { proj.clips[i].transitionIn?.duration = length }
+                proj.makeRoomForTransitions(into: proj.unlocked([id]))
+            }
+            bubble = (String(format: "%.2fs", length), CGPoint(x: p.x, y: p.y - 22))
+            NSCursor.resizeLeftRight.set()
+            needsDisplay = true
         case .rangeEdge(let isIn):
             var t = max(0, time(atX: p.x))
             if let s = snap([t], to: model.project.snapTargets(excluding: []) + [model.playhead], pixels: 6) { t += s.delta }
@@ -647,6 +765,7 @@ final class TimelineCanvas: NSView {
         drag = .none
         // A trim showed its edge's frame in the viewer: back to the edit.
         if case .trim = finished {
+            lastTrimPreview = nil
             model.sourcePreview.clear()
             model.engine.endStill()
         }
@@ -681,10 +800,13 @@ final class TimelineCanvas: NSView {
             model.commitLive()
         case .fade, .gain:
             model.commitLive()
+        case .transitionEdge:
+            model.commitLive()
         default:
             break
         }
         snapLine = nil
+        trimBlockers = [:]
         marquee = nil
         bubble = nil
         scrubReadout = nil
@@ -719,7 +841,9 @@ final class TimelineCanvas: NSView {
             candidates.append(c.start + dt)
             candidates.append(c.end + dt)
         }
-        if let s = snap(candidates, to: project.snapTargets(excluding: ids) + [model.playhead]), minStart + dt + s.delta >= -1e-9 {
+        // Moving, the clips' own edges aren't something to snap to. Duplicating (Option), the originals stay where
+        // they are, so their edges are: a copy goes straight against the end of the clip it's copied from.
+        if let s = snap(candidates, to: project.snapTargets(excluding: duplicating ? [] : ids) + [model.playhead]), minStart + dt + s.delta >= -1e-9 {
             dt += s.delta
             snapLine = s.target
             snapped = true
@@ -870,10 +994,16 @@ final class TimelineCanvas: NSView {
         // From the made-ahead frames (as sharp as the viewer's picture), drawn on the GPU straight into
         // the viewer like scrubbing, so it keeps up with the drag; the overlay just says the time. Without
         // them, frames are decoded one after another and shown as they come.
-        if let still = model.media.scrubCache.image(id, at: shown), let rt = model.media.runtimes[id] {
-            model.engine.showStill(still, orientation: rt.orientation, time: shown)
+        if let idx = model.media.scrubCache.frameIndex(id, at: shown), let rt = model.media.runtimes[id] {
+            if lastTrimPreview?.asset != id || lastTrimPreview?.index != idx {
+                lastTrimPreview = (id, idx)
+                if let still = model.media.scrubCache.image(id, at: shown) {
+                    model.engine.showStill(still, orientation: rt.orientation, time: shown)
+                }
+            }
             model.sourcePreview.label(asset, at: shown, note: left ? "In" : "Out")
         } else {
+            lastTrimPreview = nil
             model.sourcePreview.show(asset, at: shown, media: model.media, note: left ? "In" : "Out")
         }
     }
@@ -929,7 +1059,18 @@ final class TimelineCanvas: NSView {
                 let mid = (ok + bad) / 2
                 if project.fits(result(mid)) { ok = mid } else { bad = mid }
             }
+            // Probe one frame past the stop point so only the immediate blocking clip(s) light up.
+            let step = min(abs(clamped - ok), 1 / max(project.fps, 1))
+            let probe = ok + (clamped < ok ? -step : step)
+            var found = project.trimBlockers(result(probe))
+            if found.isEmpty { found = project.trimBlockers(out) }
+            var blockers: [UUID: Bool] = [:]
+            for b in found { blockers[b.clipID] = b.isRightEdge }
+            if trimBlockers.isEmpty, !blockers.isEmpty { Self.tap() }
+            trimBlockers = blockers
             out = result(ok)
+        } else {
+            trimBlockers = [:]
         }
         overrides = out
         if let g = out[grabbed.id] {
@@ -1109,8 +1250,12 @@ final class TimelineCanvas: NSView {
                     }
                 })
             }
+            // Everything about the clip, then just its grade (Color, Hue/Saturation and Levels).
+            menu.addItem(.separator())
+            let groups = Set(model.project.clips.filter { model.selection.contains($0.id) }.map { $0.linkID ?? $0.id }).count
+            menu.addItem(ActionItem("Copy Properties", enabled: model.canCopyProperties) { model.copyProperties() })
+            menu.addItem(ActionItem(groups > 1 ? "Paste Properties to \(groups) Clips" : "Paste Properties", enabled: model.canPasteProperties) { model.pasteProperties() })
             if h.clip.kind != .audio {
-                menu.addItem(.separator())
                 menu.addItem(ActionItem("Copy Grade", enabled: model.canCopyGrade) { model.copyGrade() })
                 let count = model.project.clips.filter { model.selection.contains($0.id) && $0.kind != .audio }.count
                 menu.addItem(ActionItem(count > 1 ? "Paste Grade to \(count) Clips" : "Paste Grade", enabled: model.canPasteGrade) { model.pasteGrade() })
@@ -1348,52 +1493,89 @@ final class TimelineCanvas: NSView {
         }
 
         // Clips
+        // Pre-index locked tracks and assets once per draw pass to avoid O(N*A) / O(N*T) scans.
+        let lockedTracks = Set(project.videoTracks.filter(\.locked).map(\.id) + project.audioTracks.filter(\.locked).map(\.id))
+        let assetsByID = Dictionary(project.assets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let ghostIDs = Set(ghosts.map(\.id))
         // While ⌥-dragging, the originals stay put and the dragged ones are the copies.
         let lifted = duplicating ? Set<UUID>() : Set(overrides.keys)
         for c in project.clips where !lifted.contains(c.id) {
-            drawClip(c, ctx: ctx, alpha: project.isLocked(c.trackID) ? 0.45 : 1)
+            drawClip(c, ctx: ctx, alpha: lockedTracks.contains(c.trackID) ? 0.45 : 1,
+                     lockedTracks: lockedTracks, assetsByID: assetsByID, ghostIDs: ghostIDs)
         }
         for c in overrides.values {
-            drawClip(c, ctx: ctx, alpha: 0.82)
+            drawClip(c, ctx: ctx, alpha: 0.82, lockedTracks: lockedTracks, assetsByID: assetsByID, ghostIDs: ghostIDs)
         }
         for c in ghosts {
-            drawClip(c, ctx: ctx, alpha: 0.55)
+            drawClip(c, ctx: ctx, alpha: 0.55, lockedTracks: lockedTracks, assetsByID: assetsByID, ghostIDs: ghostIDs)
         }
 
-        // Transitions: a hatched block over the stretch each one covers.
-        for b in project.clips where b.transitionIn != nil && !lifted.contains(b.id) {
-            guard let a = project.previous(touching: b), !lifted.contains(a.id),
-                  let span = project.transitionSpan(from: a, into: b), let band = rect(for: b) else { continue }
-            let r = CGRect(x: x(span.start), y: band.minY + 3, width: max(4, x(span.end) - x(span.start)), height: band.height - 6)
-            guard r.maxX > 0, r.minX < bounds.width else { continue }
-            let path = CGPath(roundedRect: r, cornerWidth: 4, cornerHeight: 4, transform: nil)
-            ctx.saveGState()
-            ctx.addPath(path)
-            ctx.clip()
-            ctx.setFillColor(NSColor(white: 0, alpha: 0.35).cgColor)
-            ctx.fill(r)
-            ctx.setStrokeColor(NSColor(white: 1, alpha: 0.35).cgColor)
-            ctx.setLineWidth(2)
-            var sx = r.minX - r.height
-            while sx < r.maxX {
-                ctx.move(to: CGPoint(x: sx, y: r.maxY))
-                ctx.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
-                sx += 7
+        // Transitions: skip both O(N^2) loops completely when the project has no transitions.
+        if project.clips.contains(where: { $0.transitionIn != nil }) {
+            // Hatched block over the stretch each visual transition covers.
+            for b in project.clips where b.transitionIn != nil && !lifted.contains(b.id) {
+                guard let a = project.previous(touching: b), !lifted.contains(a.id),
+                      let span = project.transitionSpan(from: a, into: b), let band = rect(for: b) else { continue }
+                let r = CGRect(x: x(span.start), y: band.minY + 3, width: max(4, x(span.end) - x(span.start)), height: band.height - 6)
+                guard r.maxX > 0, r.minX < bounds.width else { continue }
+                let path = CGPath(roundedRect: r, cornerWidth: 4, cornerHeight: 4, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(path)
+                ctx.clip()
+                ctx.setFillColor(NSColor(white: 0, alpha: 0.35).cgColor)
+                ctx.fill(r)
+                ctx.setStrokeColor(NSColor(white: 1, alpha: 0.35).cgColor)
+                ctx.setLineWidth(2)
+                var sx = r.minX - r.height
+                while sx < r.maxX {
+                    ctx.move(to: CGPoint(x: sx, y: r.maxY))
+                    ctx.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
+                    sx += 7
+                }
+                ctx.strokePath()
+                ctx.restoreGState()
+                ctx.addPath(path)
+                let grabbed: Bool = {
+                    if case .transitionEdge(let id, _, _, _, _) = drag { return id == b.id }
+                    return hover?.id == b.id && hover?.zone == .transitionEdge
+                }()
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(model.selection.contains(b.id) || grabbed ? 1 : 0.75).cgColor)
+                ctx.setLineWidth(grabbed ? 2 : 1.5)
+                ctx.strokePath()
             }
-            ctx.strokePath()
-            ctx.restoreGState()
-            ctx.addPath(path)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(model.selection.contains(b.id) ? 1 : 0.75).cgColor)
-            ctx.setLineWidth(1.5)
-            ctx.strokePath()
-        }
 
-        // Skim line: where the viewer is showing, while the playhead stays put.
-        if let t = model.skimTime {
-            let sx = x(t)
-            ctx.setFillColor(Theme.NS.ink(0.55).cgColor)
-            ctx.fill(CGRect(x: sx - 0.5, y: TimelineLayout.ruler, width: 1, height: bounds.height - TimelineLayout.ruler))
-            ctx.fill(CGRect(x: sx - 3, y: TimelineLayout.ruler - 6, width: 6, height: 6))
+            // The same transition on the sound it crossfades: a fainter copy over the same stretch, nothing to grab.
+            var videoByLink: [UUID: Clip] = [:]
+            for c in project.clips where c.kind == .video {
+                if let link = c.linkID { videoByLink[link] = c }
+            }
+            for b in project.clips where b.kind == .audio && !lifted.contains(b.id) {
+                guard let link = b.linkID, let v = videoByLink[link], v.transitionIn != nil,
+                      project.audioCrossfade(b).fadeIn != nil, let band = rect(for: b),
+                      let a = project.previous(touching: v), let span = project.transitionSpan(from: a, into: v) else { continue }
+                let r = CGRect(x: x(span.start), y: band.minY + 3, width: max(4, x(span.end) - x(span.start)), height: band.height - 6)
+                guard r.maxX > 0, r.minX < bounds.width else { continue }
+                let path = CGPath(roundedRect: r, cornerWidth: 4, cornerHeight: 4, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(path)
+                ctx.clip()
+                ctx.setFillColor(NSColor(white: 0, alpha: 0.2).cgColor)
+                ctx.fill(r)
+                ctx.setStrokeColor(NSColor(white: 1, alpha: 0.18).cgColor)
+                ctx.setLineWidth(2)
+                var sx = r.minX - r.height
+                while sx < r.maxX {
+                    ctx.move(to: CGPoint(x: sx, y: r.maxY))
+                    ctx.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
+                    sx += 7
+                }
+                ctx.strokePath()
+                ctx.restoreGState()
+                ctx.addPath(path)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(model.selection.contains(v.id) ? 0.6 : 0.35).cgColor)
+                ctx.setLineWidth(1)
+                ctx.strokePath()
+            }
         }
 
         // Cut preview
@@ -1505,7 +1687,9 @@ final class TimelineCanvas: NSView {
     private func drawCaptions(_ ctx: CGContext, lane: CGRect, dim: Bool) {
         let blocks = shownCaptions
         if blocks.isEmpty {
-            let note = model.captionsWaiting ? "Listening for what's said…" : "No speech heard in the captioned clips"
+            let note = model.captionsWaiting ? "Listening for what's said…"
+                : Transcripts.shared.unsupportedLanguage.map { "\($0) speech can't be transcribed on this Mac yet" }
+                ?? "No speech heard in the captioned clips"
             let hint = NSAttributedString(string: note, attributes: Self.hintAttrs)
             hint.draw(at: CGPoint(x: 12, y: lane.midY - hint.size().height / 2))
             return
@@ -1715,7 +1899,8 @@ final class TimelineCanvas: NSView {
         return CGRect(x: mx, y: 0, width: 8, height: TimelineLayout.ruler)
     }
 
-    private func drawClip(_ c: Clip, ctx: CGContext, alpha: CGFloat) {
+    private func drawClip(_ c: Clip, ctx: CGContext, alpha: CGFloat,
+                          lockedTracks: Set<UUID>, assetsByID: [UUID: MediaAsset], ghostIDs: Set<UUID>) {
         guard let full = rect(for: c) else { return }
         guard full.maxX > -4, full.minX < bounds.width + 4, full.maxY > TimelineLayout.ruler, full.minY < bounds.height else { return }
         let r = full.insetBy(dx: 0, dy: 2).insetBy(dx: min(0.5, full.width / 4), dy: 0)
@@ -1727,7 +1912,7 @@ final class TimelineCanvas: NSView {
         // Hovering a selected clip's edge shows that edge on every selected clip too, since a drag trims them
         // all; and while trimming, every clip being trimmed keeps its edge lit.
         if !hovered, let h = hover, h.zone == .left || h.zone == .right, model.selection.contains(h.id),
-           model.selection.contains(c.id), !model.project.isLocked(c.trackID) {
+           model.selection.contains(c.id), !lockedTracks.contains(c.trackID) {
             zone = h.zone
         }
         if case .trim(_, let left, _, let originals) = drag, originals.contains(where: { $0.id == c.id }) {
@@ -1736,7 +1921,7 @@ final class TimelineCanvas: NSView {
         let radius = min(7, r.width / 2)
         let path = CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)
         let visible = r.intersection(bounds.insetBy(dx: -2, dy: 0))
-        let asset = model.project.asset(c.assetID)
+        let asset = c.assetID.flatMap { assetsByID[$0] }
         let offline = c.kind.usesSource || c.kind == .image ? (asset.map { model.media.looksOffline($0) } ?? true) : false
 
         ctx.saveGState()
@@ -1744,7 +1929,7 @@ final class TimelineCanvas: NSView {
         ctx.addPath(path)
         ctx.clip()
 
-        let fill = offline && !ghosts.contains(where: { $0.id == c.id })
+        let fill = offline && !ghostIDs.contains(c.id)
             ? Theme.NS.offline
             : base
         ctx.setFillColor(fill.cgColor)
@@ -1754,7 +1939,7 @@ final class TimelineCanvas: NSView {
         case .video:
             if thumbs, let asset { drawFilmstrip(c, asset: asset, in: r, visible: visible, ctx: ctx) }
         case .image:
-            if thumbs, let img = model.media.still(c.assetID).map({ graded($0, c.grade) }) {
+            if thumbs, let img = model.media.still(c.assetID).map({ graded($0, c) }) {
                 let tileW = max(20, r.height * CGFloat(img.width) / CGFloat(max(1, img.height)))
                 var tx = r.minX + floor(max(0, visible.minX - r.minX) / tileW) * tileW
                 ctx.setAlpha(alpha * 0.85)
@@ -1780,8 +1965,16 @@ final class TimelineCanvas: NSView {
                 ctx.fill(CGRect(x: r.minX, y: r.minY, width: r.width, height: 17))
             }
             // Files from Finder being dropped have no library item yet: their outline shows the file's name, not "Missing".
-            var label = c.assetID == nil && c.kind.usesSource && ghosts.contains(where: { $0.id == c.id })
-                ? (fileGhostLabel ?? "") : model.project.name(of: c)
+            var label: String = {
+                if c.assetID == nil && c.kind.usesSource && ghostIDs.contains(c.id) { return fileGhostLabel ?? "" }
+                switch c.kind {
+                case .text:
+                    let s = c.text.string.replacingOccurrences(of: "\n", with: " ")
+                    return s.isEmpty ? "Text" : s
+                case .solid: return "Solid"
+                default: return asset?.name ?? "Missing"
+                }
+            }()
             if c.isFreeze { label += "   Freeze" } else if abs(c.speed - 1) > 0.001 { label += "   \(Int((c.speed * 100).rounded()))%" }
             if c.isReversed { label += "   Reversed" }
             if c.kind == .audio, abs(c.gainDB) > 0.05 { label += "   " + formatDB(c.gainDB) }
@@ -1790,12 +1983,24 @@ final class TimelineCanvas: NSView {
             ctx.saveGState()
             ctx.clip(to: CGRect(x: r.minX, y: r.minY, width: max(0, r.width - 16), height: 18))
             (label as NSString).draw(at: CGPoint(x: lx, y: r.minY + 2.5), withAttributes: Self.labelAttrs)
-            // A graded clip says so, and which Look: "● Warm film", or "● Graded" for adjustments only.
-            if let grade = c.grade, !grade.isNeutral, c.kind != .audio {
+            // A graded clip says so, and which Look: "● Warm film", or "● Graded" for adjustments only. A grade
+            // that's off is still there, faint and struck through, so it isn't forgotten.
+            // Color, Hue/Saturation and Levels all count: "Graded" means the clip's colour has been changed. Faint only
+            // when every one of them is switched off.
+            let colorGrade = c.grade.flatMap { $0.isNeutral ? nil : $0 }
+            let hueSat = c.hueSaturation.flatMap { $0.isNeutral ? nil : $0 }
+            let lv = c.levels.flatMap { $0.isNeutral ? nil : $0 }
+            if c.kind != .audio, colorGrade != nil || hueSat != nil || lv != nil {
+                let allOff = (colorGrade.map { $0.off } ?? true) && (hueSat.map { !$0.on } ?? true) && (lv.map { !$0.on } ?? true)
                 let x = lx + (label as NSString).size(withAttributes: Self.labelAttrs).width + 9
+                ctx.saveGState()
+                if allOff { ctx.setAlpha(0.45) }
                 drawGradeWheel(center: CGPoint(x: x + 4.5, y: r.minY + 9.5), radius: 4.5, ctx: ctx)
-                let tag = grade.look != nil ? grade.lookLabel : "Graded"
-                (tag as NSString).draw(at: CGPoint(x: x + 13, y: r.minY + 2.5), withAttributes: Self.labelAttrs)
+                let tag = colorGrade?.look != nil ? colorGrade!.lookLabel : "Graded"
+                var attrs = Self.labelAttrs
+                if allOff { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+                (tag as NSString).draw(at: CGPoint(x: x + 13, y: r.minY + 2.5), withAttributes: attrs)
+                ctx.restoreGState()
             }
             ctx.restoreGState()
         }
@@ -1839,7 +2044,14 @@ final class TimelineCanvas: NSView {
         }
 
         // Edge affordance
-        if zone == .left || zone == .right {
+        let blockedRight = trimBlockers[c.id]
+        if let rightEdge = blockedRight {
+            ctx.setFillColor(Theme.NS.alert.withAlphaComponent(0.16).cgColor)
+            ctx.fill(r)
+            ctx.setFillColor(Theme.NS.alert.cgColor)
+            let ex = rightEdge ? r.maxX - 3.5 : r.minX
+            ctx.fill(CGRect(x: ex, y: r.minY, width: 3.5, height: r.height))
+        } else if zone == .left || zone == .right {
             ctx.setFillColor(NSColor.white.cgColor)
             let ex = zone == .left ? r.minX : r.maxX - 3.5
             ctx.fill(CGRect(x: ex, y: r.minY, width: 3.5, height: r.height))
@@ -1850,7 +2062,10 @@ final class TimelineCanvas: NSView {
         ctx.saveGState()
         ctx.setAlpha(alpha)
         ctx.addPath(CGPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), cornerWidth: radius, cornerHeight: radius, transform: nil))
-        if selected {
+        if blockedRight != nil {
+            ctx.setStrokeColor(Theme.NS.alert.cgColor)
+            ctx.setLineWidth(1.5)
+        } else if selected {
             ctx.setStrokeColor(Theme.NS.selection.cgColor)
             ctx.setLineWidth(1.5)
         } else if hovered {
@@ -1908,27 +2123,45 @@ final class TimelineCanvas: NSView {
 
     private struct GradedKey: Hashable {
         let image: ObjectIdentifier
-        let grade: ColorGrade
+        let grade: ColorGrade?
+        let hueSaturation: HueSaturation?
+        let levels: LevelsAdjust?
     }
 
     /// Thumbnails with their clip's grade applied, so the timeline shows clips as they'll look.
-    private var gradedThumbs: [GradedKey: (source: CGImage, graded: CGImage)] = [:]
+    private var gradedThumbs: [GradedKey: (source: CGImage, graded: CGImage, used: Int)] = [:]
+    private var gradedClock = 0
 
-    /// A thumbnail with a grade applied: the same colour cube the viewer and export use.
-    private func graded(_ img: CGImage, _ grade: ColorGrade?) -> CGImage {
-        guard let grade, let cube = GradeBaker.cube(for: grade) else { return img }
-        let key = GradedKey(image: ObjectIdentifier(img), grade: grade)
-        if let hit = gradedThumbs[key], hit.source === img { return hit.graded }
-        let out = CIImage(cgImage: img).applyingFilter("CIColorCube", parameters: [
-            "inputCubeDimension": GradeCube.dimension,
-            "inputCubeData": cube,
-        ])
+    /// A thumbnail as the clip will look: its Color, then Hue/Saturation and Levels, with the same colour tables the
+    /// viewer and export use.
+    private func graded(_ img: CGImage, _ clip: Clip) -> CGImage {
+        let hs = clip.hueSaturation.flatMap { $0.on ? $0 : nil }, lv = clip.levels.flatMap { $0.on ? $0 : nil }
+        let cube = GradeBaker.cube(for: clip.grade)
+        let adjust = ClipEffects.adjustTable(hueSaturation: hs, levels: lv)
+        guard cube != nil || adjust != nil else { return img }
+        let key = GradedKey(image: ObjectIdentifier(img), grade: cube == nil ? nil : clip.grade, hueSaturation: hs, levels: lv)
+        gradedClock += 1
+        if var hit = gradedThumbs[key], hit.source === img {
+            hit.used = gradedClock
+            gradedThumbs[key] = hit
+            return hit.graded
+        }
+        var out = CIImage(cgImage: img)
+        if let cube {
+            out = out.applyingFilter("CIColorCube", parameters: ["inputCubeDimension": GradeCube.dimension, "inputCubeData": cube])
+        }
+        if let adjust {
+            out = out.applyingFilter("CIColorCube", parameters: ["inputCubeDimension": ClipEffects.adjustDimension, "inputCubeData": adjust])
+        }
         guard let result = TimelineCompositor.context.createCGImage(out, from: CGRect(x: 0, y: 0, width: img.width, height: img.height),
                                                                     format: .RGBA8, colorSpace: img.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!)
         else { return img }
-        // Dragging a grade slider makes a new grade every frame; old ones are let go in bulk.
-        if gradedThumbs.count > 600 { gradedThumbs.removeAll() }
-        gradedThumbs[key] = (img, result)
+        // Evict the oldest half instead of wiping the entire cache at once (avoids visible re-grade stalls).
+        if gradedThumbs.count >= 600 {
+            let oldest = gradedThumbs.sorted { $0.value.used < $1.value.used }.prefix(300)
+            for (k, _) in oldest { gradedThumbs[k] = nil }
+        }
+        gradedThumbs[key] = (img, result, gradedClock)
         return result
     }
 
@@ -1977,7 +2210,7 @@ final class TimelineCanvas: NSView {
             ctx.setAlpha(0.88)
             while x < min(r.maxX, visible.maxX), drawn < 240 {
                 let t = c.start + Double((x + tileW / 2 - r.minX) / pps)
-                if let img = frame(c.sourceTime(at: min(t, c.end))).map({ graded($0, c.grade) }) {
+                if let img = frame(c.sourceTime(at: min(t, c.end))).map({ graded($0, c) }) {
                     drawImage(img, fill: CGRect(x: x, y: r.minY, width: max(1, tileW - 1), height: r.height), ctx: ctx)
                 }
                 x += tileW
@@ -2001,7 +2234,7 @@ final class TimelineCanvas: NSView {
             let tx = r.minX + CGFloat((ts - c.sourceStart) / c.speed) * pps
             let shown = c.playsBackwards ? asset.duration - ts : ts
             let sample = c.isFreeze ? c.sourceStart : min(max(0, shown), max(0, asset.duration - 0.05))
-            if let img = model.media.thumbnail(asset: asset.id, time: sample).map({ graded($0, c.grade) }) {
+            if let img = model.media.thumbnail(asset: asset.id, time: sample).map({ graded($0, c) }) {
                 // Frames sit side by side with a 1pt dark gap, like a contact sheet.
                 drawImage(img, fill: CGRect(x: tx, y: r.minY, width: max(1, w - 1), height: r.height), ctx: ctx)
             }

@@ -29,7 +29,7 @@ final class ChromaKeyFilter: @unchecked Sendable {
 
     /// `image` with `key`'s colour made transparent. `slot` keeps layers drawn in the same frame apart.
     /// Nil when there's no Metal or the kernel couldn't be built: the caller then draws the layer whole.
-    func apply(_ image: CIImage, key: ChromaKey, slot: Int, context: CIContext) -> CIImage? {
+    func apply(_ image: CIImage, key: ForkChromaKey, slot: Int, context: CIContext) -> CIImage? {
         guard let queue else { return nil }
         let e = image.extent
         let w = Int(e.width.rounded()), h = Int(e.height.rounded())
