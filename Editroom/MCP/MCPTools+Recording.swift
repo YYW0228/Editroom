@@ -109,7 +109,7 @@ extension MCPTools {
                         for i in camClips.indices where camClips[i].kind == .video {
                             camClips[i].personMask = true
                             camClips[i].transform = cornerBubble(assetW: Double(cam.width), assetH: Double(cam.height),
-                                                                  frameW: Double(p.width), frameH: Double(p.height), scale: 0.3)
+                                                                  frameW: Double(p.width), frameH: Double(p.height), scale: 0.42)
                         }
                         do {
                             try await perform([.place(baseClips, asset: base.id), .place(camClips, asset: cam.id)],

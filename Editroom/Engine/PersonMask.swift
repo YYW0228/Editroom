@@ -52,13 +52,17 @@ final class PersonMaskFilter: @unchecked Sendable {
         context.render(moved, to: small)
 
         let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = .balanced
+        // accurate keeps the hairline: balanced shaves the crown off the silhouette.
+        request.qualityLevel = .accurate
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8
         let handler = VNImageRequestHandler(cvPixelBuffer: small, options: [:])
         do { try handler.perform([request]) } catch { return nil }
         guard let cutout = request.results?.first?.pixelBuffer else { return nil }
 
         var mask = CIImage(cvPixelBuffer: cutout)
+        // Soften the silhouette edge before it enlarges, so the outline fades instead of
+        // showing stair-steps. (CIDilate on this Vision buffer kills the CI extent — blur only.)
+        mask = mask.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2])
         let me = mask.extent
         guard me.width > 0, me.height > 0 else { return nil }
         if me.width != e.width || me.height != e.height {
