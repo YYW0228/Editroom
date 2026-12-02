@@ -52,6 +52,49 @@ enum MCPTools {
     static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
     static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
 
+    /// The argument names in `args` that the tool `name` never declared — before this a misspelled
+    /// one (an `off` where `on` was meant, a `clip_ids` on a tool asking `clip_id`) was quietly
+    /// ignored and the call reported success while changing nothing. nil when everything the call
+    /// passed is known, or when the tool itself is unknown (`call` reports that better).
+    static func unexpectedArguments(_ name: String, _ args: [String: Any]) -> String? {
+        guard let def = definitions.first(where: { ($0["name"] as? String) == name }),
+              let props = (def["inputSchema"] as? [String: Any])?["properties"] as? [String: Any] else { return nil }
+        let allowed = props.keys.sorted()
+        let unknown = args.keys.sorted().filter { !allowed.contains($0) }
+        guard !unknown.isEmpty else { return nil }
+        var text = "\(name) has no argument \(unknown.map { "\"\($0)\"" }.joined(separator: ", "))."
+        for w in unknown where nearest(w, to: allowed) != nil {
+            text += " Did you mean \"\(nearest(w, to: allowed)!)\"?"
+        }
+        text += " Known: \(allowed.joined(separator: ", "))."
+        return text
+    }
+
+    /// The closest of `names` to `word`, unless none is close enough to be worth suggesting.
+    private static func nearest(_ word: String, to names: [String]) -> String? {
+        var best: String?
+        var bestDistance = Int.max
+        for n in names {
+            let d = editDistance(Array(word), Array(n))
+            if d < bestDistance { bestDistance = d; best = n }
+        }
+        return bestDistance <= max(2, word.count / 2) ? best : nil
+    }
+
+    private static func editDistance(_ a: [Character], _ b: [Character]) -> Int {
+        var row = Array(0...b.count)
+        for i in 1...a.count {
+            var prev = row[0]
+            row[0] = i
+            for j in 1...b.count {
+                let old = row[j]
+                row[j] = min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] == b[j - 1] ? 0 : 1))
+                prev = old
+            }
+        }
+        return row[b.count]
+    }
+
     static var definitions: [[String: Any]] {
         [
             tool("get_project", "Get project", "The sequence (size, frame rate, length), tracks, and every clip with its id, track, times, source, grade, sound and transition.", readOnly: true),

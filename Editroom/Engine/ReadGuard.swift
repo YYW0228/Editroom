@@ -178,7 +178,11 @@ enum VideoFrameSampler {
                 guard let first = run.first, let last = run.last else { continue }
                 guard let reader = try? AVAssetReader(asset: asset) else { continue }
                 let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-                output.alwaysCopiesSampleData = false
+                // Always copies: with `false` the sample's CVBuffer is autoreleased and can drain between
+                // iterations, and a later copyNextSampleBuffer touches the freed buffer (SIGSEGV under a
+                // compositor pass; the upstream image path dodges this by holding each image until the
+                // next, see CompositionBuilder.returnWhile). Copying is the safe contract here.
+                output.alwaysCopiesSampleData = true
                 guard reader.canAdd(output) else { continue }
                 reader.add(output)
                 let startSec = max(trackStart, min(first, max(trackStart, trackEnd - 1.0 / 30.0)))

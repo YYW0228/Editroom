@@ -272,6 +272,9 @@ enum MCPHandler {
         case "tools/call":
             let name = params["name"] as? String ?? ""
             let args = params["arguments"] as? [String: Any] ?? [:]
+            if let oops = MCPTools.unexpectedArguments(name, args) {
+                return ok(MCPTools.failure(oops))
+            }
             if CommandLine.arguments.contains("--magic-ai") {
                 FileHandle.standardError.write("MCP CALL \(name) \(token == nil ? "live" : "draft") from \(client?.name ?? "?")\n".data(using: .utf8)!)
             }
