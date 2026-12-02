@@ -106,6 +106,10 @@ enum MCPTools {
                   "spill": num("0...1, how much of the screen's colour cast to take off the subject (default 0.6)."),
                   "inverted": ["type": "boolean", "description": "Keep the screen colour and remove everything else."],
                   "off": ["type": "boolean", "description": "Take the key off the clips."]], required: ["clip_ids"]),
+            tool("set_person_mask", "Person cut-out", "The live AI cut-out for video clips: every frame is segmented by on-device Vision and everything that isn't the person is dropped, so a presenter floats over the clips on lower tracks — no green screen, no fixed shape, the mask follows the body. Pair with set_transform for a picture-in-picture bubble.",
+                 ["clip_ids": ["type": "array", "items": ["type": "string"]],
+                  "on": ["type": "boolean", "description": "false removes the cut-out. Default true."],
+                  "corner_pip": ["type": "boolean", "description": "Also frame the clip as a small presenter in the bottom-left corner of the frame (scale and position, cut-out already on)."]], required: ["clip_ids"]),
             tool("list_looks", "List looks", "The built-in looks for set_grade.", readOnly: true),
             tool("set_audio", "Set level and fades", "A clip's sound level, and its fades: a sound clip's fade its sound, a video, photo, title or solid's fade its picture (in from black, out to black).", ["clip_id": str("A clip's id."), "gain_db": num("Sound level in dB, -60...12."), "fade_in": num("Seconds."), "fade_out": num("Seconds.")], required: ["clip_id"]),
             tool("set_transition", "Set transition", "A transition into a clip from the clip that ends where it starts on the same track.", ["clip_id": str("The later clip's id."), "kind": ["type": "string", "enum": ["dissolve", "dipToBlack", "wipe", "none"]], "duration": num("Seconds (default 0.5).")], required: ["clip_id", "kind"]),
@@ -514,6 +518,39 @@ enum MCPTools {
             try await perform(edits, model, who, draft)
             return json(clipsJSON(raw.compactMap(UUID.init(uuidString:)), now()))
 
+        case "set_person_mask":
+            let raw = args["clip_ids"] as? [String] ?? (args["clip_id"] as? String).map { [$0] } ?? []
+            guard !raw.isEmpty else { throw MCPToolError("clip_ids is needed.") }
+            let on = args["on"] as? Bool ?? true
+            let corner = args["corner_pip"] as? Bool ?? false
+            var edits: [MagicEdit] = []
+            for s in raw {
+                guard let id = UUID(uuidString: s), let c = p.clip(id) else { throw MCPToolError("No clip with id \(s).") }
+                guard c.kind == .video else { throw MCPToolError("\(p.name(of: c)) isn't a video; the AI cut-out works on picture.") }
+                guard on else {
+                    edits.append(.change(id, "No person cut-out") { proj in
+                        if let i = proj.index(of: id) { proj.clips[i].personMask = nil }
+                    })
+                    continue
+                }
+                if corner {
+                    guard let a = p.asset(c.assetID) else { throw MCPToolError("\(p.name(of: c)) needs its own picture size to place the corner bubble.") }
+                    edits.append(.change(id, "Person cut-out in the corner") { proj in
+                        guard let i = proj.index(of: id) else { return }
+                        proj.clips[i].personMask = true
+                        proj.clips[i].transform = cornerBubble(assetW: Double(a.width), assetH: Double(a.height),
+                                                               frameW: Double(proj.width), frameH: Double(proj.height),
+                                                               scale: 0.3)
+                    })
+                } else {
+                    edits.append(.change(id, "Person cut-out") { proj in
+                        if let i = proj.index(of: id) { proj.clips[i].personMask = true }
+                    })
+                }
+            }
+            try await perform(edits, model, who, draft)
+            return json(clipsJSON(raw.compactMap(UUID.init(uuidString:)), now()))
+
         case "set_audio":
             let c = try clipArg(args, p)
             var edits: [MagicEdit] = []
@@ -628,7 +665,7 @@ enum MCPTools {
 
     /// Plays edits with the agent's cursor and waits until they're done; during a Magic edit, just
     /// makes them in the draft.
-    private static func perform(_ edits: [MagicEdit], _ model: EditorModel, _ who: String, _ draft: MCPDraft?) async throws {
+    static func perform(_ edits: [MagicEdit], _ model: EditorModel, _ who: String, _ draft: MCPDraft?) async throws {
         if let draft { return draft.apply(edits) }
         reveal(edits, model)
         let color = Self.color(for: who)
@@ -822,6 +859,7 @@ enum MCPTools {
             }
             d["grade"] = gd
         }
+        if c.personMask == true { d["person_mask"] = true }
         if let k = c.chromaKey {
             d["chroma_key"] = ["color": hex(k.color), "tolerance": round3(k.tolerance), "softness": round3(k.softness),
                                "spill": round3(k.spill), "inverted": k.inverted]
@@ -1447,4 +1485,19 @@ extension MCPTools {
             return nil
         }
     }
+}
+
+
+/// The framing of a cut-out presenter locked a fixed margin in from the bottom-left
+/// corner of the frame: the bubble keeps its size wherever the person moves inside it. `x`
+/// across (right positive) and `y` down take the clip centre, as fractions of the frame; the
+/// compositor fits the footage first, so the bubble follows the source aspect.
+func cornerBubble(assetW: Double, assetH: Double, frameW: Double, frameH: Double,
+                          scale: Double) -> ClipTransform {
+    let fit = min(frameW / max(assetW, 1), frameH / max(assetH, 1))
+    let bubbleW = assetW * fit * scale, bubbleH = assetH * fit * scale
+    let margin = 0.02
+    return ClipTransform(scale: scale,
+                         x: -0.5 + bubbleW / (2 * frameW) + margin,
+                         y: 0.5 - bubbleH / (2 * frameH) - margin)
 }

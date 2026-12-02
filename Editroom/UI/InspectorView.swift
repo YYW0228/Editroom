@@ -364,6 +364,16 @@ struct InspectorView: View {
                 for i in p.clips.indices where ids.contains(p.clips[i].id) { p.clips[i].transform = nil }
             }
         }), collapsedByDefault: true, marked: !tf.isIdentity) {
+            // One video clips gets the live cut-out; the bubble then floats over the layer below.
+            if clips.allSatisfy({ $0.kind == .video }) {
+                Chip(label: "AI Cut-out", active: clips[0].personMask == true) {
+                    model.mutate { p in
+                        for i in p.clips.indices where ids.contains(p.clips[i].id) {
+                            p.clips[i].personMask = p.clips[i].personMask == true ? nil : true
+                        }
+                    }
+                }
+            }
             ParamRow(icon: .symbol("arrow.up.left.and.arrow.down.right"), label: "Scale", value: tf.scale * 100,
                      range: 5...1000, logarithmic: true, step: 1, format: Self.percentTenths,
                      onEditing: { began in

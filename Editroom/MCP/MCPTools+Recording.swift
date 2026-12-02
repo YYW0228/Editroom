@@ -28,7 +28,8 @@ extension MCPTools {
             tool("stop_recording", "Stop recording",
                  "Finishes a recording and writes the file (import says to also bring it into the library, which the default does). Says where the file is — plus camera_file and camera_bytes when the take had a camera track; both files import together. With several running, give the record_id start_recording returned; otherwise, when exactly one is running, it stops that one.",
                  ["record_id": str("Which take to stop, from start_recording. Optional when only one is running."),
-                  "import": ["type": "boolean", "description": "Add the file to the library so clips can use it. Default true."]]),
+                  "import": ["type": "boolean", "description": "Add the file to the library so clips can use it. Default true."],
+                  "pip": ["type": "boolean", "description": "With a camera take, stack the two files on the timeline by themselves: screen on V1, camera above it as a live person cut-out held in the bottom-left corner. Default true; false leaves the import plain."]]),
             tool("recording_status", "Recording status",
                  "Whether something is recording, what and for how long — or the file from the last take. With several running it lists each with its record_id.",
                  ["record_id": str("Ask about one take, from start_recording. Omit for the overall picture.")],
@@ -92,6 +93,32 @@ extension MCPTools {
                     }
                     result["imported"] = assets.map { ["id": $0.id.uuidString, "name": $0.name,
                                                        "duration": $0.duration, "width": $0.width, "height": $0.height] }
+                    // A screen take paired with a camera take stacks itself: the screen lies on
+                    // V1, the camera rises above it as a live cut-out presenter, held small in
+                    // the bottom-left corner — a fixed bubble whatever the person does inside it.
+                    let doPip = (args["pip"] as? Bool) ?? true
+                    if doPip, assets.count == 2, urls.count == 2, let base = assets.first, let cam = assets.last {
+                        let p = model.project
+                        let baseTrack = p.videoTracks.first!.id
+                        let camTrack: UUID = p.videoTracks.dropFirst().first { t in
+                            !p.clips.contains { $0.trackID == t.id && $0.start < cam.duration && $0.end > 0 }
+                        }?.id ?? { model.addTrack(.video); return model.project.videoTracks.last!.id }()
+                        let baseAudio = p.freeTrack(.audio, start: 0, duration: base.duration) ?? p.audioTracks.first!.id
+                        var baseClips = model.makeClips(.asset(base.id), at: 0, videoTrack: baseTrack, audioTrack: baseAudio)
+                        var camClips = model.makeClips(.asset(cam.id), at: 0, videoTrack: camTrack, audioTrack: baseAudio)
+                        for i in camClips.indices where camClips[i].kind == .video {
+                            camClips[i].personMask = true
+                            camClips[i].transform = cornerBubble(assetW: Double(cam.width), assetH: Double(cam.height),
+                                                                  frameW: Double(p.width), frameH: Double(p.height), scale: 0.3)
+                        }
+                        do {
+                            try await perform([.place(baseClips, asset: base.id), .place(camClips, asset: cam.id)],
+                                              model, who, nil)
+                            result["pip"] = ["base": base.name, "presenter": cam.name, "cutout": true, "corner": "bottom-left"]
+                        } catch {
+                            result["pip_error"] = "\(error)"
+                        }
+                    }
                 }
                 return json(result)
             } catch let e as RecorderError {

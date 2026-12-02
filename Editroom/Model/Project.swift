@@ -106,6 +106,9 @@ struct Clip: Identifiable, Codable, Hashable {
     var transform: ClipTransform?
     /// Chroma keying for video clips; nil means the picture is drawn whole.
     var chromaKey: ChromaKey?
+    /// Live AI cut-out: a per-frame Vision mask drops everything that isn't the person, so a
+    /// presenter floats over the clips on lower tracks — the picture-in-picture bubble.
+    var personMask: Bool?
     /// A transition into this clip from the clip that ends where it starts, on the same track.
     var transitionIn: Transition?
     /// A freeze frame: shows the single frame at `sourceStart` for its whole length.

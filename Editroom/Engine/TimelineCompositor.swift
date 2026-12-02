@@ -49,6 +49,9 @@ struct RenderLayer {
     let transform: ClipTransform?
     /// Chroma keying drawn on the clip: one colour of it is transparent, so what's under the clip shows.
     let key: ChromaKey?
+    /// Live AI person cut-out keyed over the clip's pixels (see `PersonMaskFilter`): the room
+    /// vanishes and only the presenter is drawn, over whatever layer sits below.
+    let personMask: Bool
     /// A video layer's place in its file, for scrubbing from made-ahead frames (nil: not from them).
     let scrub: ScrubSource?
 
@@ -59,6 +62,7 @@ struct RenderLayer {
         self.color = color
         transform = clip.transform.flatMap { $0.isIdentity ? nil : $0 }
         key = clip.chromaKey
+        personMask = clip.personMask == true
         start = clip.start - plan.leadIn
         end = clip.end + plan.tailOut
         fadeStart = clip.start
@@ -253,6 +257,12 @@ final class TimelineCompositor: NSObject, AVVideoCompositing {
             if let key = layer.key,
                let keyed = ChromaKeyFilter.shared.apply(image, key: key, slot: index, context: context) {
                 image = keyed
+            }
+            // Live AI cut-out, keyed the same way on the layer's own pixels: only the person's
+            // alpha survives, and the framing below shapes the presenter bubble from it.
+            if layer.personMask,
+               let cut = PersonMaskFilter.shared.apply(image, slot: index, context: context) {
+                image = cut
             }
             if let w = layer.wipe(at: t) {
                 image = image.cropped(to: CGRect(x: 0, y: 0, width: size.width * w, height: size.height))
